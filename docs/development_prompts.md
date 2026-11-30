@@ -475,3 +475,163 @@ Provide a concise summary of modified files, actual test results, expected versu
 
 Stop after completing increment 2.
 ````
+
+## Prompt #006
+
+````text
+# Prompt #006 — Implement the Save Gate
+
+Continue the Expense Claim Reviewer implementation, focusing exclusively on Increment 3: Save Gate and decision validation.
+
+## 1. Review the existing implementation
+
+Before making changes, inspect:
+
+- `docs/architecture.md`
+- `docs/development_prompts.md`
+- The existing models, storage and configuration modules.
+- The deterministic Policy Engine.
+- Existing policy files and reference data.
+- The existing test suite.
+
+Follow the established architecture and reuse existing components. Do not duplicate financial business logic.
+
+Work exclusively within the current project directory.
+
+## 2. Implement the Save Gate
+
+Implement the decision validation and persistence layer, using `validators.py` and other existing modules as appropriate.
+
+The Save Gate must independently recompute the authoritative financial evaluation using the deterministic Policy Engine before allowing a proposed decision to be persisted.
+
+Validate the proposed decision against the authoritative evaluation, including:
+
+- Claim ID.
+- Decision.
+- Approved amount in USD.
+- Policy references.
+- Flags.
+- Escalation target.
+- Escalation reason, where applicable.
+
+Do not trust financial values supplied by the model.
+
+Reject any proposal that conflicts with the authoritative evaluation.
+
+## 3. Enforce financial and security invariants
+
+Ensure that:
+
+- Approved amounts never exceed the claimed amount converted to USD.
+- Rejected, escalated and needs_info decisions always have a zero approved amount.
+- Prohibited expenses cannot be approved.
+- Invalid decisions cannot be persisted.
+- Unknown claims cannot be persisted.
+- Stale or mismatched evaluations cannot be used to authorize a decision.
+- Untrusted claim descriptions cannot override validation rules.
+- Monetary comparisons use Decimal, not floating-point arithmetic.
+- Output conforms to the established decision schema.
+
+Use the existing evaluation digest and provenance design where applicable.
+
+Do not introduce shortcuts based on sample claim IDs or expected test outcomes.
+
+## 4. Validate employee-facing responses
+
+Implement deterministic reply validations wherever reasonably possible.
+
+The employee-facing response must:
+
+- Address the employee by their first name.
+- Explain the reason for the decision.
+- Include required next steps when information is missing.
+- Include required claim-specific information from the evaluation.
+- Avoid payment promises or payment dates.
+- Avoid exposing other employees' information.
+- Avoid accusations of dishonesty or fraud.
+- End with the Finance Operations signature.
+
+Distinguish deterministic checks from semantic checks that cannot be reliably enforced with simple code.
+
+Document remaining limitations instead of claiming that all semantic risks have been eliminated.
+
+## 5. Safe persistence
+
+Only persist decisions after all mandatory validations pass.
+
+Reuse existing storage utilities and ensure:
+
+- Atomic writes.
+- Correct claim-to-output association.
+- No partial decision files.
+- No unauthorized file paths.
+- Previously valid decisions remain unchanged when a new invalid proposal is rejected.
+- Internal evaluation metadata is kept separate from the employee-facing output.
+
+Preserve the existing intake functionality.
+
+## 6. Automated testing
+
+Add focused unit and integration tests for the Save Gate.
+
+Cover at least:
+
+- Valid approval.
+- Valid rejection.
+- Valid escalation.
+- Valid needs_info decision.
+- Overpayment attempt.
+- Incorrect decision.
+- Incorrect policy references.
+- Incorrect flags.
+- Incorrect escalation target.
+- Invalid escalation reason.
+- Unknown claim.
+- Mismatched or stale evaluation.
+- Prohibited expense approval attempt.
+- Invalid employee-facing response.
+- Unauthorized output path.
+- Rejected proposal does not create an output file.
+- Rejected update does not overwrite a previously valid decision.
+- Successful persistence of validated decisions.
+- Existing functionality remains unchanged.
+
+Use temporary runtime directories during tests.
+
+Run the complete regression suite:
+
+`python -m unittest discover -s tests -v`
+
+Do not modify original reference data.
+
+## 7. Scope restrictions
+
+Do not implement MCP servers, the Agent Loop, persistent conversations, Streamlit or the review CLI in this increment.
+
+Do not execute live LLM requests or make external API calls.
+
+Do not add dependencies unless strictly necessary. Report any such requirement before adding it.
+
+Do not commit or push changes.
+
+## 8. Documentation and completion report
+
+Update architecture documentation only where necessary.
+
+Append this prompt to `docs/development_prompts.md`, following the established format.
+
+Provide a concise implementation report containing:
+
+1. Files created.
+2. Files modified.
+3. Save Gate implementation summary.
+4. Decision validation rules.
+5. Reply validation rules.
+6. Security guarantees.
+7. Known limitations and assumptions.
+8. Number of tests executed, passed and failed.
+9. Confirmation that original reference data remains unchanged.
+10. Confirmation that no external API calls were made.
+
+Stop after completing this increment.
+````

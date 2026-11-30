@@ -26,6 +26,11 @@ class Paths:
         return self.runtime_dir / "outbox"
 
     @property
+    def reviews(self) -> Path:
+        """Internal review records; never part of a deliverable."""
+        return self.runtime_dir / "sessions" / "reviews"
+
+    @property
     def employees_file(self) -> Path:
         return self.data_dir / "employees.json"
 

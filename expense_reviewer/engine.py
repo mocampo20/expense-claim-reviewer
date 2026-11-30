@@ -126,7 +126,9 @@ def parse_facts(data: object) -> Facts:
 
 
 def _check_quotes(claim: Claim, facts: Facts) -> None:
-    texts = (claim.description, claim.vendor, claim.category)
+    texts = (
+        claim.description, claim.vendor, claim.category, claim.pre_approval or ""
+    )
     quotes = [(f"items.{i}.quote", item.quote) for i, item in enumerate(facts.items)]
     quotes += [
         (f"tripwire_notes.{i}.quote", note.quote)

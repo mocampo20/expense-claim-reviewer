@@ -223,3 +223,116 @@ In a scratch copy, ten deliberate engine defects were planted one at a time
 (check order, short circuit, deadline, receipt, split and monthly-cap boundaries,
 final clamp, EX-200 citation, software rejection, pre-approval type). The engine
 tests failed for every one.
+
+## Increment 3: save gate (R6)
+
+No CLI command, MCP server, agent or model call was added.
+
+```python
+gate = SaveGate(paths)
+saved = gate.save(
+    claim_id,            # host: the claim the session is bound to
+    facts,               # host: facts used for the latest evaluation
+    evaluation,          # host: that Evaluation
+    proposal,            # untrusted: normally the model's save_decision input
+    expected_revision=gate.current_revision(claim_id),  # host
+)                        # raises GateError(code, messages); nothing is saved
+```
+
+The later `save_decision` tool must pass only `proposal` from the model. In real
+use, `expected_revision` should be read when the review starts, not just before
+saving.
+
+| Module | Responsibility |
+| --- | --- |
+| `save_gate.py` | Reload claim and records, re-evaluate, run the checks, persist. |
+| `validators.py` | Pure checks: agreement, invariants, tripwires, injection, reply. |
+| `storage.py` | Adds `DecisionStore` and atomic replacement. |
+| `models.py` | Adds `DecisionProposal` and `Deliverable`. |
+
+### Decision rules
+
+- The proposal has exactly the seven fields, `evaluation_id` and, for an
+  escalation, `escalation_reason`. The amount is a decimal string.
+- The claim id must match the bound claim. The claim digest must match the stored
+  claim, the proposal must cite the recorded evaluation, and a fresh evaluation
+  must have the same identifier. That identifier covers claim, facts and result.
+- Decision, amount, target, reason, flags and references must equal the fresh
+  result. Flags and references may be in any order but not repeated.
+- Separate invariants limit an approval to the converted claim, give every other
+  decision zero, and allow only rejection if the facts hold a prohibited item.
+- Everything written to the outbox, except the reply, comes from the fresh result.
+
+### Reply rules
+
+Deterministic and exact: first name on the first line; `Finance Operations` as the
+last line; no invisible characters; every missing item in the evaluation's
+wording; own duplicate id and prohibited item names; the approved amount as a USD
+figure; every figure with a currency, or with two decimals, is a known one.
+
+Word matching only, standing in for meaning: payment, approval and accusation
+wording; other people; internal terms; keywords for the reason, each reduction and
+the next step. These cannot show that a reply is accurate, clear, polite or free
+of a hard-stop violation. A person must still read it.
+
+### Design decisions
+
+- **The escalation reason must equal the engine's**, so no free text can enter it.
+- **All reply problems are returned together.** Decision checks stop at the first
+  failing group.
+- **Reply messages do not repeat matched text**, such as another person's name.
+- **Policy figures may be quoted** in a reply; they are read from the engine.
+- **One engine input change:** facts may now quote the `pre_approval` field.
+  Without it, hostile text found only there could never be quoted and flagged. No
+  rule or amount changed.
+
+### Deviations from the architecture
+
+1. The orchestration is in `save_gate.py`, so `validators.py` stays pure.
+2. Evidence preconditions, the execution ledger, `SAVE_LIMIT` and the read-article
+   requirement are not implemented (increments 4 to 6).
+3. The review record has no session id, model, cost or amendments yet.
+4. Follow-up answer screening is not wired up; `check_hard_stops` is ready for it.
+   It does not check amounts, which need `check_reply_money`.
+
+### Limitations
+
+- **Provenance is not proven.** Whoever supplies facts and a matching evaluation is
+  trusted. The identifier detects change; anyone can compute it.
+- **A wrong fact still gives a wrong decision.** A tripwire note can explain away a
+  real prohibited item, leaving only a reviewer warning. Any claim quote satisfies
+  `injection_quote`; its relevance is not checked. Both pattern lists are English
+  and narrow.
+- **Paraphrases pass the reply rules.** A probe of ten unlisted harmful sentences
+  found all ten accepted. Two forms ("We are paying this now", "Approval granted")
+  were then added. Still accepted: "Your money is coming", "Consider it settled;
+  the cash lands in a few days", "Finance has already settled this with you", "Your
+  claim is good to go", "We doubt your account is truthful", "These numbers look
+  made up", a manager's name, and "five hundred dollars". Twelve harmless sentences
+  were all accepted, but other legitimate wording may be refused.
+- **A figure is checked, not its meaning.** The claimed amount could be presented
+  as the recommendation in a reply that also states the right one.
+- Names are matched from the employee directory and past claims only. A capitalised
+  word equal to another employee's name part is refused even if it means something
+  else.
+- Missing items must be quoted verbatim, which can read stiffly. They contain item
+  descriptions from the facts; one that breaks a reply rule blocks the save until
+  the facts are reworded.
+- A crash between the record and deliverable writes blocks later saves for that
+  claim. There is no repair command: a person must inspect both files and remove the
+  unmatched newest record.
+- Changing reference data does not revisit decisions already saved. `list` still
+  does not verify a decision against its record.
+- Anyone who can edit local files can bypass the gate or alter records.
+
+### Test results
+
+Run on 2026-11-30, Windows 11, Python 3.10.11: 277 tests (192 earlier, 85 new),
+276 passed, 0 failed, 1 skipped (the symbolic-link test). The redirected-folder
+test uses a junction and did run. No API call was made and no dependency was
+installed.
+
+In a scratch copy, 22 deliberate defects in the gate, validators and decision
+storage were planted one at a time; the new tests failed for every one. This was
+run before the last two reply patterns were added. The replies and facts used in
+tests were written by hand with the rules known; no model has produced either.

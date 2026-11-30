@@ -1,7 +1,9 @@
-"""Claim files: safe paths, atomic writes and controlled reads."""
+"""Claim and decision files: safe paths, atomic writes and controlled reads."""
 
+import hashlib
 import json
 import os
+import re
 import secrets
 import time
 from collections.abc import Callable
@@ -42,6 +44,14 @@ class CorruptFile(StorageError):
 
 class ClaimConflict(StorageError):
     """The id is already used by a claim with different content."""
+
+
+class RevisionConflict(StorageError):
+    """The decision changed since the caller last looked at it."""
+
+
+class InconsistentDecision(StorageError):
+    """The saved decision does not match the latest review record."""
 
 
 class SaveResult(Enum):
@@ -120,8 +130,10 @@ def _publish_exclusively(temporary: Path, target: Path) -> None:
         os.link(temporary, target)
 
 
-def create_file_atomically(path: Path, text: str) -> None:
-    """Create ``path`` so that readers see either nothing or the whole content."""
+def _write_through_temporary(
+    path: Path, text: str, publish: Callable[[Path, Path], object]
+) -> None:
+    """Write beside ``path``, then give the complete file its final name."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.stem}.{secrets.token_hex(4)}.tmp")
     try:
@@ -129,12 +141,22 @@ def create_file_atomically(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        _retry_if_locked(lambda: _publish_exclusively(temporary, path))
+        _retry_if_locked(lambda: publish(temporary, path))
     finally:
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
             pass  # A leftover .tmp file is ignored by every reader.
+
+
+def create_file_atomically(path: Path, text: str) -> None:
+    """Create ``path`` so that readers see either nothing or the whole content."""
+    _write_through_temporary(path, text, _publish_exclusively)
+
+
+def replace_file_atomically(path: Path, text: str) -> None:
+    """Create or replace ``path``; readers see the old or the new content."""
+    _write_through_temporary(path, text, os.replace)
 
 
 # --- Claims -------------------------------------------------------------------
@@ -231,6 +253,131 @@ class ClaimStore:
         if not isinstance(outcome, str) or outcome not in _DECISIONS:
             return "decision unreadable"
         return f"reviewed: {outcome}"
+
+
+# --- Decisions ----------------------------------------------------------------
+
+_RECORD_NAME = re.compile(r"r([1-9][0-9]{0,5})\.json")
+
+
+def _sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+class DecisionStore:
+    """Current decisions in the outbox, with one internal record per revision.
+
+    This class does not judge decisions; only the save gate should call ``write``.
+    Paths are built from the claim id alone, so a caller cannot choose one.
+    """
+
+    def __init__(self, paths: Paths) -> None:
+        self._paths = paths
+
+    def _directory(self, directory: Path) -> Path:
+        """Refuse a runtime folder that a link or junction moves elsewhere."""
+        expected = self._paths.runtime_dir.resolve() / directory.relative_to(
+            self._paths.runtime_dir
+        )
+        if directory.resolve() != expected:
+            raise StorageError("refused: path is outside the expected directory")
+        return expected
+
+    def _locations(self, claim_id: str) -> tuple[Path, Path]:
+        """The deliverable file and the claim's record directory."""
+        try:
+            validate_claim_id(claim_id)
+        except ValueError as error:
+            raise StorageError(f"invalid claim id: {error}") from None
+        outbox = self._directory(self._paths.outbox)
+        reviews = self._directory(self._paths.reviews)
+        return (
+            _resolve_inside(outbox, f"{claim_id}.json"),
+            _resolve_inside(reviews, claim_id),
+        )
+
+    def current_revision(self, claim_id: str) -> int:
+        """Return 0 if nothing is saved.
+
+        The deliverable is authoritative: if it differs from the latest record,
+        for example after a crash, InconsistentDecision is raised.
+        """
+        deliverable, records = self._locations(claim_id)
+        try:
+            names = [p.name for p in records.iterdir()] if records.exists() else []
+            content = (
+                _retry_if_locked(deliverable.read_bytes)
+                if deliverable.exists()
+                else None
+            )
+        except OSError as error:
+            raise StorageError(
+                f"{claim_id}: decision cannot be read ({error.strerror})"
+            ) from None
+        matches = (_RECORD_NAME.fullmatch(name) for name in names)
+        latest = max((int(m.group(1)) for m in matches if m), default=0)
+        mismatch = InconsistentDecision(
+            f"{claim_id}: the saved decision does not match its review record"
+        )
+        if latest == 0:
+            if content is not None:
+                raise mismatch
+            return 0
+        record = read_json(_resolve_inside(records, f"r{latest}.json"))
+        if (
+            content is None
+            or not isinstance(record, dict)
+            or record.get("deliverable_sha256") != _sha256(content)
+        ):
+            raise mismatch
+        return latest
+
+    def write(
+        self,
+        claim_id: str,
+        deliverable_text: str,
+        record: dict[str, Any],
+        expected_revision: int,
+    ) -> int:
+        """Save the next revision: first its record, then the deliverable.
+
+        Creating the record is exclusive, so of two writers expecting the same
+        revision only one succeeds. If the deliverable cannot be written, the new
+        record is removed and the previous decision stays as it was.
+        """
+        changed = f"{claim_id}: the saved decision has changed"
+        if self.current_revision(claim_id) != expected_revision:
+            raise RevisionConflict(changed)
+        deliverable, records = self._locations(claim_id)
+        revision = expected_revision + 1
+        content = {
+            **record,
+            "claim_id": claim_id,
+            "revision": revision,
+            "deliverable": deliverable_text,
+            "deliverable_sha256": _sha256(deliverable_text.encode("utf-8")),
+        }
+        record_path = records / f"r{revision}.json"
+        failed = f"{claim_id}: decision cannot be saved"
+        try:
+            create_file_atomically(
+                record_path, json.dumps(content, ensure_ascii=False, indent=2) + "\n"
+            )
+        except FileExistsError:
+            raise RevisionConflict(changed) from None
+        except OSError as error:
+            raise StorageError(f"{failed} ({error.strerror})") from None
+        try:
+            replace_file_atomically(deliverable, deliverable_text)
+        except BaseException as error:
+            try:
+                _retry_if_locked(record_path.unlink)
+            except OSError:
+                pass  # The mismatch is reported before any later save.
+            if isinstance(error, OSError):
+                raise StorageError(f"{failed} ({error.strerror})") from None
+            raise
+        return revision
 
 
 # --- Reference data -----------------------------------------------------------

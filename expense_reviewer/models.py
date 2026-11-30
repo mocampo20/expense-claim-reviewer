@@ -1,4 +1,4 @@
-"""Schemas (Claim, Facts, Evaluation), structural validation and warnings.
+"""Schemas (Claim, Facts, Evaluation, decisions), validation and warnings.
 
 For claims, two levels of problem are kept apart:
 
@@ -29,7 +29,7 @@ from pydantic import (
     model_validator,
 )
 
-from .money import format_amount, parse_decimal_text, validate_amount
+from .money import CENT, format_amount, parse_decimal_text, validate_amount
 
 MAX_TEXT_LENGTH = 200
 MAX_DESCRIPTION_LENGTH = 5000
@@ -389,6 +389,18 @@ class CalculationLine(_Strict):
     note: str
 
 
+def check_escalation(decision: str, target: str, reason: str | None) -> None:
+    """A target and a one-line reason belong to escalations, and only to them."""
+    escalated = decision == "escalate"
+    if escalated != (target != "none"):
+        raise ValueError("escalation target does not match the decision")
+    if escalated:
+        if not reason or not reason.strip() or len(reason.splitlines()) != 1:
+            raise ValueError("an escalation needs a one-line reason")
+    elif reason is not None:
+        raise ValueError("only an escalation may have a reason")
+
+
 class Evaluation(_Strict):
     evaluation_id: str
     claim_digest: str
@@ -422,16 +434,76 @@ class Evaluation(_Strict):
         elif self.approved_amount_usd != 0:
             raise ValueError("only an approval may have an amount")
 
-        escalated = self.decision == "escalate"
-        if escalated != (self.escalate_to != "none"):
-            raise ValueError("escalation target does not match the decision")
-        reason = self.escalation_reason
-        if escalated:
-            if not reason or not reason.strip() or len(reason.splitlines()) != 1:
-                raise ValueError("an escalation needs a one-line reason")
-        elif reason is not None:
-            raise ValueError("only an escalation may have a reason")
+        check_escalation(self.decision, self.escalate_to, self.escalation_reason)
 
         if "prohibited_item" in self.flags and self.decision != "reject":
             raise ValueError("a prohibited item can only be rejected")
         return self
+
+
+# --- Decisions: the untrusted proposal and the saved deliverable --------------
+
+MAX_REPLY_LENGTH = 4000
+MAX_REASON_LENGTH = 500
+
+ReplyText = Annotated[
+    str, Field(max_length=MAX_REPLY_LENGTH), AfterValidator(_not_blank)
+]
+
+
+class DecisionProposal(_Strict):
+    """A decision someone, normally the model, asks to save. Nothing in it is
+    trusted: the save gate compares it with its own evaluation."""
+
+    evaluation_id: Annotated[str, Field(max_length=MAX_TEXT_LENGTH)]
+    claim_id: Annotated[str, AfterValidator(validate_claim_id)]
+    decision: DecisionName
+    # A decimal string such as "198.00"; floats and ints are refused.
+    approved_amount_usd: DecimalText
+    policy_refs: Annotated[list[PolicyRef], Field(max_length=20)]
+    flags: Annotated[list[Flag], Field(max_length=20)]
+    reply_to_employee: ReplyText
+    escalate_to: EscalationTarget
+    escalation_reason: (
+        Annotated[str, Field(max_length=MAX_REASON_LENGTH)] | None
+    ) = None
+
+
+class Deliverable(_Strict):
+    """The saved decision: the seven policy fields, plus ``escalation_reason``
+    for an escalation only. It holds no internal evaluation metadata."""
+
+    claim_id: Annotated[str, AfterValidator(validate_claim_id)]
+    decision: DecisionName
+    approved_amount_usd: Decimal
+    policy_refs: tuple[PolicyRef, ...]
+    flags: tuple[Flag, ...]
+    reply_to_employee: ReplyText
+    escalate_to: EscalationTarget
+    escalation_reason: str | None = None
+
+    @model_validator(mode="after")
+    def _enforce_invariants(self) -> "Deliverable":
+        amount = self.approved_amount_usd
+        if not amount.is_finite() or amount != amount.quantize(CENT):
+            raise ValueError("the amount must have at most two decimal places")
+        if self.decision == "approve":
+            if amount <= 0:
+                raise ValueError("an approval must be above zero")
+        elif amount != 0:
+            raise ValueError("only an approval may have an amount")
+        check_escalation(self.decision, self.escalate_to, self.escalation_reason)
+        return self
+
+    def to_json(self) -> str:
+        """Keys in policy order; the amount is a JSON number with two decimals."""
+        lines = []
+        for name, value in self:
+            if name == "escalation_reason" and value is None:
+                continue
+            if isinstance(value, Decimal):
+                rendered = format_amount(value.quantize(CENT))
+            else:
+                rendered = json.dumps(value, ensure_ascii=False)
+            lines.append(f"  {json.dumps(name)}: {rendered}")
+        return "{\n" + ",\n".join(lines) + "\n}\n"

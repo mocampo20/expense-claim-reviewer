@@ -1,7 +1,7 @@
 # Expense Claim Reviewer: Architecture
 
-Status: design document. Increments 1 and 2 (intake and policy engine) are
-implemented; see `implementation_notes.md`. The rest is proposed.
+Status: design document. Increments 1 to 3 (intake, policy engine and save gate)
+are implemented; see `implementation_notes.md`. The rest is proposed.
 
 Baseline: Windows, Python 3.10.11, `claude-agent-sdk` 0.2.189 (bundled Claude
 Code CLI 2.1.332), `mcp` 2.3.0 (installed as an SDK dependency).
@@ -92,7 +92,8 @@ expense-claim-reviewer/
     policy_index.py           # article loading and keyword search
     money.py                  # Decimal parsing, conversion, rounding
     engine.py                 # ordered checks and amounts (pure functions)
-    validators.py             # decision gate, reply and hard-stop rules
+    validators.py             # gate checks, reply and hard-stop rules (pure)
+    save_gate.py              # reload, re-evaluate, check, persist
     review_server.py          # in-process MCP server
     inbox_server.py           # external stdio MCP server (own process)
     hooks.py                  # PreToolUse guard, audit hooks
@@ -250,7 +251,10 @@ Decimal already quantized to cents.
 - Save writes the internal record first and then replaces the deliverable. The
   deliverable is authoritative; a hash mismatch with the latest record (for
   example after a crash) is reported and must be resolved before another save.
-  Earlier revisions remain in `sessions/reviews/`.
+  Earlier revisions remain in `sessions/reviews/`. If the deliverable write fails
+  without a crash, the new record is removed. Records are created exclusively, so
+  two writers cannot both create one revision. A record does not yet hold session
+  id, model, cost or amendments (increments 5 to 7).
 - `data/` is opened read-only. All paths are resolved and must stay inside their
   expected directory.
 - One application process per claim is supported; save checks the expected
@@ -432,7 +436,10 @@ It has no list, write or arbitrary-path capability.
 - **Output:** `{saved: true, revision}`.
 - **Errors:** `EVALUATION_NOT_LATEST`, `CLAIM_CHANGED`, `DECISION_MISMATCH`
   (expected and received), `REPLY_REJECTED` (rule codes), `SAVE_LIMIT`,
-  `WRITE_FAILED`.
+  `WRITE_FAILED`. The implemented gate also returns codes for invalid or
+  mismatched input, stale evaluations, tripwires, invariants and revision
+  conflicts (see `save_gate.py`). `SAVE_LIMIT`, the evidence preconditions and
+  the read-article check belong to the tool layer, not yet built.
 
 ### 5.9 `get_saved_decision`
 
@@ -586,8 +593,13 @@ Validation layers, outermost first:
    alcohol" is handled) and becomes a reviewer warning. Tripwires never decide a
    claim. Narrow injection patterns do force the `injection_attempt` flag.
 6. **Save gate.** `save_decision` re-runs the engine from stored facts and fresh
-   files, then requires exact equality of decision, amount, target, flags (as a
-   set) and policy references (as a set).
+   files, then requires exact equality of decision, amount, target, escalation
+   reason, flags (as a set, without repeats) and policy references (likewise).
+   The recorded evaluation only detects staleness; saved values come from the
+   fresh one. Tripwires and forced injection patterns are also enforced here
+   (`TRIPWIRE_UNADDRESSED`, `INJECTION_UNFLAGGED`), so an injection flag is added
+   by correcting the facts and re-evaluating, never by the gate.
+   `evaluate_claim` should run the same two checks when it is built.
 7. **Independent invariants**, checked even if the engine is wrong: non-approve
    means amount 0; approve means more than 0 and no more than claimed; escalation
    target and reason are consistent; the key set matches section 4.2; enum and
@@ -605,7 +617,8 @@ Reply validator:
 | No accusation | Terms such as fraud, dishonest, lied, cheating, suspicious, deliberately split. |
 | No internal flags | Raw flag names. |
 | Money | Every currency amount must be in the evaluation; an approval states the approved amount. |
-| Required content | All missing items; own duplicate id; the prohibited item; procurement or IT; escalation next step. |
+| Required content | All missing items, in the evaluation's wording, with a request to send them; own duplicate id; the prohibited item; procurement or IT; escalation next step; a keyword for the reason and for each reduction; on approval, "recommend" and "final review/decision". |
+| Plain text | No invisible or text-direction characters. |
 
 The same hard-stop validator runs on **follow-up answers before they are
 displayed**. Text is buffered; a violation gets one corrective retry, then a fixed
@@ -625,7 +638,7 @@ These controls **reduce but do not eliminate** semantic and privacy risk:
 | Fact validation | A quote can be genuine but misread. Sums can reconcile while an item has the wrong kind, a prohibited part is overlooked, or a meaning is lost (negation, irony, another language). |
 | Keyword tripwires | Miss synonyms, misspellings, other languages and obfuscation; also raise false alarms. A model may give a poor explanation for a hit. |
 | Injection patterns | Novel wording may go unflagged. The save gate limits its effect on the outcome, but not on how facts are read. |
-| Reply validation | Paraphrased accusations, implied payment, indirect identification or an unknown person's name may pass. Strict patterns may reject harmless text. |
+| Reply validation | Paraphrased accusations, implied payment or approval, indirect identification or an unknown person's name (including managers and approvers, which records do not load) may pass. A correct figure may be given a wrong meaning, an amount may be written in words, and a required keyword does not prove a clear or correct explanation. Strict patterns may reject harmless text. |
 | User confirmation | A user may confirm something untrue or too quickly. Receipts themselves are not inspected. |
 | Minimal tool output | Claim free text can itself contain another person's data, which reaches the model, transcript and API. |
 
