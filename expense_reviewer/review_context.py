@@ -9,11 +9,13 @@ The ledger holds **host-level** evidence only:
 * ``external_result``: the host handed over a ``read_claim`` result, which was
   accepted only after matching it against the claim on disk.
 
-Neither proves that the model's SDK conversation made or saw the call. SDK hook
-and message-stream evidence (architecture section 6.1) is a later increment, and
-so is saving this state in a session record: for now it lives in memory.
+Neither alone proves that the model's SDK conversation made or saw the call.
+``sdk_evidence.py`` cross-checks the entries against the hooks and the message
+stream after a run. Saving this state in a session record is a later increment:
+for now it lives in memory.
 """
 
+import hashlib
 import json
 import uuid
 from collections.abc import Callable
@@ -53,6 +55,15 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def payload_digest(payload: object) -> str:
+    """A digest of a JSON value that ignores key order and spacing."""
+    return text_digest(json.dumps(payload, sort_keys=True, ensure_ascii=False))
+
+
 class EvidenceSource(Enum):
     IN_PROCESS_HANDLER = "in_process_handler"
     EXTERNAL_RESULT = "external_result"
@@ -70,6 +81,9 @@ class LedgerEntry:
     source: EvidenceSource
     tool_use_id: str | None  # only the SDK knows it; None for handler evidence
     time: datetime
+    # What was returned, for matching against the SDK messages: ``text_digest`` of
+    # a handler result, or ``payload_digest`` of an external one.
+    output_digest: str | None = None
 
 
 class ExecutionLedger:
@@ -95,6 +109,7 @@ class ExecutionLedger:
         *,
         claim_digest: str | None = None,
         tool_use_id: str | None = None,
+        output_digest: str | None = None,
     ) -> None:
         """Call only after a tool has succeeded."""
         self._entries.append(
@@ -107,6 +122,7 @@ class ExecutionLedger:
                 source,
                 tool_use_id,
                 self._clock(),
+                output_digest,
             )
         )
 
@@ -244,7 +260,7 @@ class ReviewContext:
     ) -> bool:
         """Host only: accept a ``read_claim`` result as evidence, or refuse it.
 
-        Later a ``PostToolUse`` hook will call this. It fails closed: an error
+        The ``PostToolUse`` hook (``hooks.py``) calls this. It fails closed: an error
         result, or anything that is not exactly what the server returns for the
         claim now on disk, records nothing and returns False.
         """
@@ -264,6 +280,7 @@ class ReviewContext:
             EvidenceSource.EXTERNAL_RESULT,
             claim_digest=digest,
             tool_use_id=tool_use_id,
+            output_digest=payload_digest(received),
         )
         return True
 

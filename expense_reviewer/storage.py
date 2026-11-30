@@ -118,6 +118,27 @@ def _resolve_inside(directory: Path, filename: str) -> Path:
     return path
 
 
+def contained_directory(paths: Paths, directory: Path) -> Path:
+    """Refuse a runtime folder that a link or junction moves elsewhere."""
+    expected = paths.runtime_dir.resolve() / directory.relative_to(paths.runtime_dir)
+    if directory.resolve() != expected:
+        raise StorageError("refused: path is outside the expected directory")
+    return expected
+
+
+def append_line(path: Path, line: str) -> None:
+    """Append one line to a log, refusing a file that is a link."""
+
+    def operation() -> None:
+        if path.is_symlink():
+            raise StorageError("refused: the log file is a link")
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line + "\n")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _retry_if_locked(operation)
+
+
 def _publish_exclusively(temporary: Path, target: Path) -> None:
     """Atomically give ``temporary`` its final name; never replace a file.
 
@@ -274,23 +295,14 @@ class DecisionStore:
     def __init__(self, paths: Paths) -> None:
         self._paths = paths
 
-    def _directory(self, directory: Path) -> Path:
-        """Refuse a runtime folder that a link or junction moves elsewhere."""
-        expected = self._paths.runtime_dir.resolve() / directory.relative_to(
-            self._paths.runtime_dir
-        )
-        if directory.resolve() != expected:
-            raise StorageError("refused: path is outside the expected directory")
-        return expected
-
     def _locations(self, claim_id: str) -> tuple[Path, Path]:
         """The deliverable file and the claim's record directory."""
         try:
             validate_claim_id(claim_id)
         except ValueError as error:
             raise StorageError(f"invalid claim id: {error}") from None
-        outbox = self._directory(self._paths.outbox)
-        reviews = self._directory(self._paths.reviews)
+        outbox = contained_directory(self._paths, self._paths.outbox)
+        reviews = contained_directory(self._paths, self._paths.reviews)
         return (
             _resolve_inside(outbox, f"{claim_id}.json"),
             _resolve_inside(reviews, claim_id),

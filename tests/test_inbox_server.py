@@ -10,7 +10,7 @@ import unittest
 
 from mcp import Client
 
-from expense_reviewer.config import PROJECT_ROOT, Paths
+from expense_reviewer.config import CONFLICTING_VARIABLES, PROJECT_ROOT, Paths
 from expense_reviewer.engine import claim_digest
 from expense_reviewer.inbox_server import stdio_config
 from expense_reviewer.models import Claim
@@ -265,11 +265,10 @@ class ProcessTests(InboxTestCase):
         self.assertEqual(config["command"], sys.executable)
         self.assertEqual(config["args"], ["-m", "expense_reviewer.inbox_server"])
         self.assertEqual(config["env"]["ANTHROPIC_API_KEY"], "")
-        self.assertEqual(
-            set(config["env"]),
-            {"PYTHONPATH", "REVIEW_RUNTIME_DIR", "REVIEW_CLAIM_ID",
-             "ANTHROPIC_API_KEY"},
-        )
+        binding = {"PYTHONPATH", "REVIEW_RUNTIME_DIR", "REVIEW_CLAIM_ID"}
+        blanked = {"ANTHROPIC_API_KEY", *CONFLICTING_VARIABLES}
+        self.assertEqual(set(config["env"]), binding | blanked)
+        self.assertEqual({config["env"][name] for name in blanked}, {""})
         with self.assertRaises(ValueError):
             stdio_config(self.paths, "../x")
 

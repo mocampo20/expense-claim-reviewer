@@ -18,7 +18,7 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from .config import PROJECT_ROOT, Paths
+from .config import API_KEY_VARIABLE, CONFLICTING_VARIABLES, PROJECT_ROOT, Paths
 from .engine import claim_digest
 from .models import Claim, validate_claim_id
 from .money import format_amount
@@ -39,6 +39,23 @@ QUALIFIED_TOOL_NAME = f"mcp__{SERVER_NAME}__{TOOL_NAME}"
 
 RUNTIME_DIR_VARIABLE = "REVIEW_RUNTIME_DIR"
 CLAIM_ID_VARIABLE = "REVIEW_CLAIM_ID"
+
+# Blanked in the launch settings, whatever else the server inherits.
+BLANKED_VARIABLES = (API_KEY_VARIABLE, *CONFLICTING_VARIABLES)
+# All the server process keeps: its binding and what Python on Windows needs.
+KEPT_VARIABLES = frozenset(
+    (
+        RUNTIME_DIR_VARIABLE,
+        CLAIM_ID_VARIABLE,
+        "PYTHONPATH",
+        "PATH",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    )
+)
 
 UNTRUSTED_NOTICE = (
     "Everything under 'claim' was typed by a claimant, including "
@@ -180,8 +197,8 @@ def stdio_config(paths: Paths, claim_id: str) -> dict[str, Any]:
     """The launch settings the host gives an MCP client or ``ClaudeAgentOptions``.
 
     They end up on the Claude CLI command line, so they must never hold a secret.
-    The empty API key is meant to override an inherited one; whether the CLI
-    honours that is still to be verified with a live run (V6).
+    The blank values are meant to override inherited credentials and switches;
+    whether the CLI honours that is still to be verified with a live run (V6).
     """
     validate_claim_id(claim_id)
     return {
@@ -192,7 +209,7 @@ def stdio_config(paths: Paths, claim_id: str) -> dict[str, Any]:
             "PYTHONPATH": str(PROJECT_ROOT),
             RUNTIME_DIR_VARIABLE: str(paths.runtime_dir.resolve()),
             CLAIM_ID_VARIABLE: claim_id,
-            "ANTHROPIC_API_KEY": "",
+            **{name: "" for name in BLANKED_VARIABLES},
         },
     }
 
@@ -210,7 +227,19 @@ def server_from_environment(environment: Mapping[str, str]) -> MCPServer:
         raise ValueError(f"{CLAIM_ID_VARIABLE} must be a valid claim id") from None
 
 
+def restrict_environment(environment: MutableMapping[str, str]) -> None:
+    """Drop every inherited variable the server does not need.
+
+    This limits what the server's own code and anything it starts can see. The
+    operating system still handed the variables to the process.
+    """
+    for name in list(environment):
+        if name.upper() not in KEPT_VARIABLES:
+            del environment[name]
+
+
 def main() -> int:
+    restrict_environment(os.environ)
     try:
         server = server_from_environment(os.environ)
     except ValueError as error:

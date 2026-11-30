@@ -819,3 +819,105 @@ Provide a concise implementation report containing:
 
 Stop after completing Increment 4.
 ````
+
+## Prompt #008
+
+````text
+# Prompt #008 — SDK Configuration, Hooks and Audit
+
+Continue the Expense Claim Reviewer project, focusing exclusively on Increment 5 of the established architecture.
+
+## 1. Review existing implementation
+
+Inspect:
+
+- docs/architecture.md
+- docs/implementation_notes.md
+- docs/development_prompts.md
+- Existing MCP servers and ReviewContext.
+- Save Gate and execution ledger.
+- Installed Claude Agent SDK interfaces.
+- Existing test suite.
+
+Work exclusively within the current project directory. Reuse existing components and preserve the established architecture.
+
+## 2. SDK configuration
+
+Implement validated Claude Agent SDK options according to the architecture.
+
+Requirements:
+
+- Explicit model and authentication configuration.
+- Positive, finite maximum budget and turn limits.
+- Explicit MCP tool allowlist.
+- Register both existing MCP servers.
+- Disable unauthorized built-in tools, shell and arbitrary file access.
+- Prevent inheritance of unrelated instructions, plugins and MCP servers.
+- Restrict the external stdio server environment.
+- No permission bypass modes.
+- Never expose credentials in logs or tracked files.
+
+Update .env.example if necessary, using placeholders only.
+
+## 3. Hooks and audit
+
+Implement the SDK hooks and audit mechanisms described in the architecture.
+
+Ensure that:
+
+- Unauthorized tool calls are denied.
+- Attempted, successful and failed calls are distinguishable.
+- Successful external read_claim results are connected to ReviewContext.record_inbox_result.
+- External results are verified against the authorized claim.
+- SDK events are cross-checked with the host execution ledger wherever supported.
+- Missing or inconsistent evidence fails closed.
+- Audit records are sanitized and contain no credentials or unnecessary employee information.
+
+Inspect actual SDK hook contracts. Document assumptions requiring live verification.
+
+## 4. Testing
+
+Add focused tests for configuration, authorization, hooks, audit records, evidence verification, execution limits and failure handling.
+
+Use synthetic SDK events or mocks where necessary. Clearly distinguish mocked tests from real SDK protocol tests.
+
+Run the complete regression suite:
+
+python -m unittest discover -s tests -v
+
+Perform targeted mutation testing when useful, with a strict maximum of 20 mutations.
+
+Twenty is a maximum, not a mandatory target. Prioritize critical safeguards, avoid redundancy and use focused test subsets in isolated scratch copies.
+
+## 5. Scope and cost restrictions
+
+- Do not implement the Agent Loop or review CLI yet.
+- Do not implement persistent sessions or Streamlit.
+- Do not modify original reference data.
+- Do not weaken existing safeguards.
+- Preserve the documented technical backlog.
+- Do not install dependencies without justification.
+- Do not execute live LLM requests or billable API calls.
+- Do not use Claude Code authentication for application tests.
+- Do not commit or push.
+
+## 6. Completion report
+
+Update architecture and implementation notes where necessary, and append this prompt to docs/development_prompts.md.
+
+Report:
+
+1. Files created and modified.
+2. SDK interfaces and configuration implemented.
+3. Required environment variables.
+4. Tool allowlist and disabled capabilities.
+5. Hook and audit behavior.
+6. Integration with the execution ledger.
+7. Offline validation commands.
+8. Test and mutation results.
+9. Remaining SDK assumptions and security limitations.
+10. Confirmation that reference data is unchanged.
+11. Confirmation that no live model requests or external API calls were made.
+
+Stop after completing Increment 5.
+````

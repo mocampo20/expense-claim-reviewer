@@ -459,3 +459,108 @@ Run the server tests alone, without an API key:
 .\.venv\Scripts\python.exe -m unittest tests.test_inbox_server -v
 .\.venv\Scripts\python.exe -m unittest tests.test_review_server tests.test_review_workflow -v
 ```
+
+## Increment 5: SDK options, hooks, audit and run verification (R2, R5)
+
+No agent loop, review command, saved session or live request was added. The CLI
+was never started: `claude.exe` was only read, to look for variable names and how
+it builds a stdio server's environment.
+
+| Module | Responsibility |
+| --- | --- |
+| `config.py` | Adds required settings, the `.env` reader and refused variables. |
+| `agent.py` | Builds and re-validates `ClaudeAgentOptions`. Starts nothing. |
+| `hooks.py` | `PreToolUse` guard and attempt log, result hooks, evidence adapter. |
+| `audit.py` | Sanitized `logs/audit/<claim_id>.jsonl`. |
+| `sdk_evidence.py` | `init` check and cross-check of a finished run. |
+| `prompts.py` | The short system prompt. |
+
+```python
+settings = load_settings(os.environ)            # ConfigError if unsafe
+context = ReviewContext.start(paths, claim_id)
+hooks = ReviewHooks(context)
+options = build_options(settings, hooks)        # both servers, nine tools
+monitor = RunMonitor(hooks, settings)
+# Increment 6: stop if monitor.observe(message) returns anything; after the
+# ResultMessage, the claim is reviewed only if monitor.verify().reviewed.
+```
+
+Changes to earlier code:
+
+- `review_context.py` and `review_server.py`: ledger entries keep `output_digest`.
+  `review_server.py` also exports `CLAIM_TOOL_NAMES`.
+- `inbox_server.py`: the launch settings blank every refused variable besides the
+  API key, and the server drops unneeded variables at startup. One existing test
+  was updated to require the larger exact set, still all blank.
+- `storage.py`: the link-safety helper is now `contained_directory`, shared with
+  the audit log; adds `append_line`.
+
+No evidence precondition, limit, gate rule or policy rule was relaxed. No
+dependency was installed or changed.
+
+Verified against `claude-agent-sdk` 0.2.189: `ClaudeAgentOptions`, `HookMatcher`,
+the three tool hook input types, `PreToolUseHookSpecificOutput`, the message and
+content block types, `ClaudeSDKClient` and `Transport`.
+
+### Choices and deviations
+
+1. The guard counts each denied `save_decision` toward the save limit. Otherwise
+   moving a reply check into the hook would have allowed unlimited retries.
+2. After any integrity problem, the guard denies every further call.
+3. A failure event for a call the guard never saw or had denied is only logged: a
+   CLI may report calls it refused itself.
+4. `RunReport` distinguishes `verified` (the accounts agree) from `reviewed` (also
+   saved).
+5. A non-empty working directory stops startup.
+6. The first live run listed under increment 5 was excluded by the request.
+
+### Limitations
+
+- **Everything about the CLI is unverified** (V1 to V3, V6, V7, V11, V13 to V18).
+  The strict matching may fail a legitimate first live run; that fails closed.
+- A transformed, truncated or differently shaped tool result, a rewritten input or
+  an unexpected `init` value will make a run unverified.
+- Verification happens after the tools ran. A failed run can leave a saved
+  decision in the outbox, which `list` shows as reviewed. Only the audit log
+  records the verdict, and no command reads it.
+- If the audit log fails after a handler ran, its ledger entry remains. The run
+  fails and later calls are denied, but the earlier action is not undone.
+- `max_budget_usd` is enforced by the CLI from its own estimate and may be
+  overshot by the turn in progress. The check afterwards detects, not prevents.
+- No wall-clock timeout and no cumulative cost limit exist yet.
+- The CLI inherits the whole parent environment apart from the refused variables.
+  Unrelated secrets in it are visible to the CLI process. Managed (administrator)
+  settings are not disabled by `setting_sources=[]`.
+- The stdio server still receives what the CLI passes it before dropping it.
+- The refused-variable list names known switches only.
+- A model-chosen tool name that looks like an identifier is logged as sent.
+- The audit log is not tamper-evident, rotated or locked across processes, and it
+  holds claim ids.
+- `disallowed_tools` names known built-ins; `tools=[]` is the real control.
+- Two tests use private SDK code: the command-line builder and, from increment 4,
+  the MCP bridge. An SDK upgrade may break them.
+- The increment 4 open risks (fact classification, meal cap duplication,
+  injection detection, reply validation, interrupted persistence) are **all
+  unchanged**. The hard-stop check in the guard is the same word matching.
+
+### Test results
+
+Run on 2026-11-30, Windows 11, Python 3.10.11:
+`python -m unittest discover -s tests -v` ran 462 tests (356 earlier, 106 new):
+461 passed, 0 failed, 1 skipped (the symbolic-link test). Junction tests ran. No
+API call was made and no real key was used.
+
+| File | Kind |
+| --- | --- |
+| `test_agent_config.py` | Real settings and options; real SDK command-line builder (not started); real stdio server. |
+| `test_hooks.py` | **Synthetic** hook events against the real context, tools and audit log. |
+| `test_sdk_evidence.py` | **Synthetic** SDK messages and hook events (mocked CLI). |
+| `test_sdk_protocol.py` | **Real SDK protocol code with a fake CLI**, including one whole review with the real stdio inbox server. |
+
+None of these is a live test. In a scratch copy, 20 safeguards were disabled one
+at a time and the matching test module failed for every one.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_agent_config tests.test_hooks -v
+.\.venv\Scripts\python.exe -m unittest tests.test_sdk_evidence tests.test_sdk_protocol -v
+```

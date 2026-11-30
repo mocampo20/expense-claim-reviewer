@@ -12,7 +12,6 @@ rejections carry the SDK's own "Input validation error" text, not the envelope,
 and never reach the handler: nothing is recorded or counted for them.
 """
 
-import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -63,6 +62,7 @@ from .review_context import (
     EvidenceSource,
     ReviewContext,
     review_tool,
+    text_digest,
 )
 from .save_gate import GateError
 from .storage import DecisionStore, InconsistentDecision, StorageError
@@ -702,6 +702,10 @@ _SPECS = (
 
 TOOL_NAMES: tuple[str, ...] = tuple(spec.name for spec in _SPECS)
 QUALIFIED_TOOL_NAMES: tuple[str, ...] = tuple(review_tool(n) for n in TOOL_NAMES)
+# The tools that act on a claim, which must be the bound one.
+CLAIM_TOOL_NAMES: tuple[str, ...] = tuple(
+    spec.name for spec in _SPECS if "claim_id" in spec.schema["properties"]
+)
 
 _JSON_TYPES = {"string": str, "array": list, "object": dict}
 
@@ -749,9 +753,10 @@ def _make_tool(context: ReviewContext, spec: _Spec) -> SdkMcpTool:
             return _result(failure.to_json(), is_error=True)
         context.ledger.record(
             review_tool(spec.name),
-            outcome.result_digest or hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            outcome.result_digest or text_digest(text),
             EvidenceSource.IN_PROCESS_HANDLER,
             claim_digest=outcome.claim_digest,
+            output_digest=text_digest(text),
         )
         return _result(text)
 

@@ -1,8 +1,9 @@
 # Expense Claim Reviewer: Architecture
 
-Status: design document. Increments 1 to 4 (intake, policy engine, save gate and
-both MCP servers) are implemented; see `implementation_notes.md`. The rest is
-proposed. No live agent has run.
+Status: design document. Increments 1 to 5 (intake, policy engine, save gate,
+both MCP servers, SDK options, hooks, audit and run verification) are
+implemented; see `implementation_notes.md`. The rest is proposed. No live agent
+has run, so nothing here proves how the Claude CLI behaves.
 
 Baseline: Windows, Python 3.10.11, `claude-agent-sdk` 0.2.189 (bundled Claude
 Code CLI 2.1.332), `mcp` 2.3.0 (installed as an SDK dependency).
@@ -99,9 +100,11 @@ expense-claim-reviewer/
     inbox_server.py           # external stdio MCP server (own process)
     review_context.py         # host-owned binding, execution ledger, limits
     tool_errors.py            # error envelope shared by both servers
-    hooks.py                  # PreToolUse guard, audit hooks
+    hooks.py                  # PreToolUse guard, result hooks, evidence adapter
+    audit.py                  # sanitized JSONL audit log
+    sdk_evidence.py           # init check and cross-check of a finished run
     sessions.py               # claim-to-session mapping
-    agent.py                  # SDK options, review and chat loops
+    agent.py                  # SDK options; review and chat loops later
     prompts.py                # short system prompt
   tests/                      # standard-library unittest
   inbox/  outbox/             # runtime data, must be git-ignored
@@ -294,7 +297,8 @@ against the claim (section 7, layer 4) and raises `FactsError` if they conflict.
 One `ClaudeSDKClient` conversation per claim. The initial prompt contains **only
 the claim id and the task**, not claim text or policy text.
 
-Proposed `ClaudeAgentOptions`:
+`ClaudeAgentOptions` (built and re-checked by `agent.build_options` and
+`validate_options`; `resume` and the loops are not implemented):
 
 | Option | Value | Why |
 | --- | --- | --- |
@@ -309,18 +313,35 @@ Proposed `ClaudeAgentOptions`:
 | `hooks` | Section 7 | Guard and audit. |
 | `max_turns` / `max_budget_usd` | From configuration; **final values pending** | Bounded loop. Startup fails if unset or not positive. |
 | `cwd` | Fixed empty `sessions/workspace/` | Stable for resume and contains nothing to read. |
-| `env` | `CLAUDE_CONFIG_DIR=<project>/sessions/claude` | App-owned transcripts. |
-| `model` | From configuration; **final selection pending** (V10) | No hard-coded default. Candidates are compared against the test oracle for accuracy and cost. |
+| `env` | The API key, `CLAUDE_CONFIG_DIR=<project>/sessions/claude` and the switches below | Explicit authentication; app-owned transcripts. |
+| `cli_path` | The CLI bundled with the SDK | No fallback to another Claude Code installation. |
+| `session_id` | The `ReviewContext` UUID | Lets hooks and messages be matched to the review. |
+| `model` | From configuration; **final selection pending** (V10); no fallback model | No hard-coded default. Candidates are compared against the test oracle for accuracy and cost. |
 
-Configuration names: `REVIEW_MODEL`, `REVIEW_MAX_TURNS`, `REVIEW_MAX_BUDGET_USD`
-and `REVIEW_CLAIM_BUDGET_USD`, documented in `.env.example` when implemented. The
-model used by the coding assistant to build this project is independent of the
-runtime agent model and implies nothing about its selection.
+CLI switches: `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1`,
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
+`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`,
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+`ENABLE_CLAUDEAI_MCP_SERVERS=false` and `ENABLE_TOOL_SEARCH=false`. The names
+occur in the bundled binary; their effect is **[Verify]** (V13).
 
-The application adds a wall-clock timeout, at most 4 evaluations and 5 rejected
-saves per query, and a cumulative cost ceiling per claim kept in the session
-record. On the `init` system message it compares the reported tools and server
-status with the expected list and **aborts if anything differs**.
+Configuration names: `ANTHROPIC_API_KEY`, `REVIEW_MODEL`, `REVIEW_MAX_TURNS` (1 to
+100) and `REVIEW_MAX_BUDGET_USD` (above 0, at most 50), all required, from the
+environment or else `.env`. The two upper bounds are technical, not policy.
+`REVIEW_CLAIM_BUDGET_USD` waits for the session record (increment 7). The model
+used by the coding assistant to build this project is independent of the runtime
+agent model and implies nothing about its selection.
+
+The SDK merges `env` over the whole parent environment and cannot remove a
+variable. Startup therefore **refuses** inherited variables that select another
+credential, provider, endpoint or shell wrapper (`config.CONFLICTING_VARIABLES`),
+and a key that is a Claude login token.
+
+Implemented limits: turns and budget (SDK options), 4 evaluations and 5 rejected
+saves per query, and a 100,000-character bound on one tool input. A wall-clock
+timeout and a cumulative cost ceiling per claim are not implemented (increments 6
+and 7). `sdk_evidence.check_init` compares the `init` message with the
+configuration; the later loop must **abort if anything differs**.
 
 A run succeeds only if `save_decision` succeeded during it. Limits, API errors
 and refusals are reported as "not reviewed"; code never invents a fallback
@@ -605,8 +626,26 @@ tool_use_id, time`:
 - Employee and related-claim lookups carry the claim digest, so changed claim
   content makes them stale.
 
-Hook and message-stream evidence, the `init` check and persistence in
-`sessions/<claim_id>.json` are not implemented (increments 5 to 7).
+**Added in increment 5**, tested with a fake CLI only:
+
+- `PostToolUse` (`hooks.py`) is the only caller of `record_inbox_result`. It
+  requires a call the guard let pass, with the same session, tool-use id, tool and
+  input, one recognised result shape, `ok: true`, and a written audit record.
+- Each entry also keeps `output_digest`: the exact text of a handler result, or a
+  canonical digest of the external payload.
+- `sdk_evidence.RunMonitor.verify` compares the message stream, the hooks' record
+  and the ledger. Every ledger entry needs its own successful `ToolUseBlock` and
+  `ToolResultBlock` and the reverse: external entries by tool-use id, handler
+  entries one to one by tool name and result text, because handlers get no id.
+  The `init` message, one successful `ResultMessage`, a known cost within budget
+  and any saved decision are checked too.
+- Any problem fails the run. After the first problem seen by a hook, the guard
+  denies every further call. Verification runs **after** the tools, so a decision
+  may already be in the outbox when a run fails; it must be reported as
+  unverified. Nothing marks that on disk yet.
+
+The loop that calls `observe` and `verify` (increment 6) and persistence in
+`sessions/<claim_id>.json` (increment 7) are not implemented.
 
 The model has no tool that writes the ledger, so quoting or guessing a digest is
 insufficient. Missing, malformed or unrecognized hook results fail closed with
@@ -620,9 +659,13 @@ Validation layers, outermost first:
 
 1. **Availability.** No built-in tools; exact allow-list; init-time verification.
 2. **`PreToolUse` guard hook.** Denies tools outside the allow-list, a claim id
-   other than the bound one, oversized input, and a `save_decision` whose reply
-   violates a hard stop. Registered with `on_failure="block"`, so a crashing hook
-   denies the call. **[Confirmed option]**
+   other than the bound one, oversized input, subagent or other-session calls, a
+   reused or untrackable tool-use id, and a `save_decision` whose reply violates a
+   hard stop. It never returns "allow". Every denied `save_decision` counts
+   toward the save limit, although it does not reach the handler. All hooks are
+   registered with `on_failure="block"`, so a crashing hook denies the call.
+   **[Confirmed: the SDK sends it and refuses a CLI that does not acknowledge it;
+   the CLI's behaviour is V14]**
 3. **Schema validation** of tool arguments.
 4. **Fact validation.** Item amounts are non-negative and sum exactly to the
    claim (known amounts may not exceed it when one is `null`); quotes occur in the claim or a confirmed amendment; nights, days and
@@ -665,10 +708,16 @@ The same hard-stop validator runs on **follow-up answers before they are
 displayed**. Text is buffered; a violation gets one corrective retry, then a fixed
 safe message. Mid-turn assistant text is not displayed.
 
-Audit hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) append JSONL with
-time, session, claim, tool-use id, tool, redacted input, outcome, and duration.
-Full employee records and descriptions are not logged. Hooks for one event run
-concurrently **[Confirmed]**, so guard and audit hooks do not depend on each other.
+Audit hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) append JSONL to
+`logs/audit/<claim_id>.jsonl` with time, session, claim, tool-use id, tool,
+sanitized input, event, error code and duration. Events: `attempted`, `denied`,
+`succeeded`, `failed`, `evidence_accepted`, `evidence_rejected`, `inconsistent`,
+`run_verified`, `run_unverified`. Sanitizing is by allow-list: only ids, digests
+and closed values are written; claim text, facts, queries, replies, amounts, tool
+results and error messages are not. If the log cannot be written, the call is
+blocked or its result is not accepted as evidence. The log is never evidence.
+Hooks for one event run concurrently **[Confirmed]**, so guard and audit hooks do
+not depend on each other.
 
 ### 7.1 Residual risks
 
@@ -834,12 +883,18 @@ files. The inbox process can read one validated
 claim file at a time. Application process permissions are not an OS sandbox.
 
 **Credentials.** The key comes from the environment or git-ignored `.env`. It is
-never logged, placed in prompts, or passed in MCP configuration. Startup only
-checks that it exists. SDK subprocesses inherit the parent environment
-**[Confirmed]**; whether the CLI passes the key on to the stdio server is
-**[Verify]**. The server environment will blank `ANTHROPIC_API_KEY` if the override
-proves effective. Because `CLAUDE_CONFIG_DIR` is app-owned, an API key is expected;
-an existing user login is not used **[Verify]**.
+never logged, placed in prompts, put on a command line or given a value in MCP
+configuration; it reaches the CLI through its environment. Startup checks only its
+form. Its wrapper hides it from `repr`, not from `str`, formatting or JSON. SDK
+subprocesses inherit the parent environment **[Confirmed]**. For the stdio server:
+the CLI is asked for an allow-listed base environment, the launch settings blank
+the key and every conflicting variable, and the server drops every variable it
+does not need when it starts. Only the last is tested here. Static reading of the
+bundled CLI suggests that configured values override inherited ones **[Verify]**.
+Other secrets in the parent environment are still inherited by the CLI. Because
+`CLAUDE_CONFIG_DIR` is app-owned, an existing user login is not expected to be
+used, and the `init` check requires the key source `ANTHROPIC_API_KEY`
+**[Verify]**.
 
 **Public repository.** The GitHub repository is public, so anything committed is
 published and may remain in history after deletion.
@@ -938,6 +993,14 @@ Hand-derived expected outcomes (amounts checked with Decimal; not reference answ
 - `ResultMessage` exposes cost, turns, session id, errors and permission denials.
 - `init` data includes the tool list and MCP server statuses.
 - `ClaudeSDKClient` must be used within one async context.
+- It accepts a custom `Transport`; with a fake one, hook registration (including
+  `onFailure`), hook dispatch, the in-process MCP bridge and message parsing run
+  offline (tests).
+- `connect` raises if blocking hooks are registered and the other side does not
+  acknowledge `on_failure` (tests).
+- A raising hook callback is answered with a control error (test).
+- Options become the intended CLI arguments; `env` is not among them (tests).
+- `tool_response` is typed `Any`: the SDK promises no shape for MCP results.
 
 **To verify** during implementation (needs a live run, which was not performed):
 
@@ -955,6 +1018,12 @@ Hand-derived expected outcomes (amounts checked with Decimal; not reference answ
 | V10 | Runtime model, limits, reliability and cost per claim (selection pending). | Measure, then document in README. |
 | V11 | `PostToolUse` exposes the external MCP result in a parseable form and completes before the model's next tool call. | Build ledger entries from `ToolResultBlock` in the message stream. |
 | V12 | `cleanupPeriodDays` is honoured through `settings`. | Document retention and resume within it. |
+| V13 | The CLI honours the switches in section 4.5, including the stdio environment allow-list. | Keep the startup refusals and the server's own restriction; inspect the server's inherited environment. |
+| V14 | A deny, and a failed or timed-out hook with `on_failure="block"`, really stop the call. | Do not proceed. |
+| V15 | `init` reports exactly our nine tools, both servers `connected`, no plugins, `dontAsk`, the key source `ANTHROPIC_API_KEY`, the configured model id, our session id and working directory. | Correct only the expectation shown to be wrong; never drop a check. |
+| V16 | Hook `session_id` and `tool_use_id` equal those in the messages; the input is the same in `PreToolUse`, `PostToolUse` and `ToolUseBlock`. | Runs fail closed until the matching is adapted. |
+| V17 | MCP results arrive in `PostToolUse` and in `ToolResultBlock` in a recognised shape, with the server's exact text. | Add only the observed shape to `parse_tool_result`; never accept altered text. |
+| V18 | The CLI needs no file in the working directory (a second review requires it to be empty). | Use a fresh directory per review. |
 
 ## 13. Design decisions
 
@@ -981,9 +1050,11 @@ Each increment ends with passing tests.
 2. Records, policy index, ordered engine with sample and boundary tests. (R6)
 3. Decision gate and reply validators. (R6)
 4. In-process server; external inbox server; tool tests. (R4)
-5. Hooks, execution ledger, configuration and SDK options; first live run, resolving
-   V1 to V3, V6, V7 and V11. (R2, R5)
-6. Review command, visible trace, limits and failure handling. (R2, R5)
+5. Hooks, execution ledger, configuration and SDK options. (R2, R5) Implemented
+   offline. The first live run planned here was not performed and moves to
+   increment 6.
+6. Review command, visible trace, limits and failure handling; first live run,
+   resolving V1 to V3, V6, V7, V11 and V13 to V18. (R2, R5)
 7. Sessions, chat, amendments and restart tests; V4, V5, V8, V9, V12. (R3)
 8. Model and budget selection (V10); live sample/unseen/hostile runs; sanitized
    `results/` and `evidence/`; README and reflection.
