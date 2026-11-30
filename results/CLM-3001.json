@@ -1,0 +1,9 @@
+{
+  "claim_id": "CLM-3001",
+  "decision": "approve",
+  "approved_amount_usd": 198.00,
+  "policy_refs": ["EX-201"],
+  "flags": [],
+  "reply_to_employee": "Daniel, thank you for your claim for the lunch at Bistro 44 on 26 February with your guests from Acme Corp. The meal is within the $75 per person limit for three people, and the attendees and business purpose were provided. I recommend reimbursing USD 198.00, subject to final review by a finance reviewer, who will make the final decision. No further action is needed from you at this time.\n\nFinance Operations",
+  "escalate_to": "none"
+}

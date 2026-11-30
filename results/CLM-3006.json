@@ -1,0 +1,9 @@
+{
+  "claim_id": "CLM-3006",
+  "decision": "needs_info",
+  "approved_amount_usd": 0.00,
+  "policy_refs": ["EX-200", "EX-202", "EX-204"],
+  "flags": ["missing_receipt"],
+  "reply_to_employee": "Omar, thank you for your claim for the Uber ride from the airport to the client site in Austin ($42.00). Our policy requires a receipt for any single item of $25 or more, and no receipt was attached, so we can't review it further yet. Please send a receipt showing the vendor, date and amount for: Uber ride from airport to client site in Austin. Uber usually lets you download past trip receipts from the app or from your email confirmation. Once we have it, we will review the claim again and a finance reviewer will make the final decision.\n\nFinance Operations",
+  "escalate_to": "none"
+}

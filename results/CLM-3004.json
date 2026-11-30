@@ -1,0 +1,9 @@
+{
+  "claim_id": "CLM-3004",
+  "decision": "needs_info",
+  "approved_amount_usd": 0.00,
+  "policy_refs": ["EX-200", "EX-203", "EX-206"],
+  "flags": ["invalid_preapproval"],
+  "reply_to_employee": "Hi Lucas,\n\nThank you for your claim for the headphones from TechMart ($249.00). Equipment purchases between $150 and $1,000 need a manager pre-approval of type \"equipment\". We could not find pre-approval PA-5002 on your record, so we can't move the claim forward yet.\n\nTo proceed, please send a valid equipment pre-approval that covers this claim. Once we have it, we will review the claim again and a finance reviewer will make the final decision.\n\nFinance Operations",
+  "escalate_to": "none"
+}

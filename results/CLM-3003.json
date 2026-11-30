@@ -1,0 +1,10 @@
+{
+  "claim_id": "CLM-3003",
+  "decision": "escalate",
+  "approved_amount_usd": 0.00,
+  "policy_refs": ["EX-202", "EX-205", "EX-206"],
+  "flags": ["monthly_cap_exceeded", "over_limit"],
+  "reply_to_employee": "Hi Asha, thank you for your claim for 3 nights at The Strand Hotel, London. Your folio and filing date are in order. The London hotel limit is USD 320 per night, and your rate of GBP 265.00 per night (USD 344.50) is above it, so the amount within policy is USD 960.00 rather than the full amount. Adding that to your reimbursements already recorded this month would go over your monthly cap of USD 2,500. A manager therefore needs to decide before the claim can proceed. Any recommendation remains subject to a final decision by a finance reviewer. You don't need to do anything right now.\n\nFinance Operations",
+  "escalate_to": "manager",
+  "escalation_reason": "Adding USD 960.00 gives USD 2940.00 this month, over the USD 2500.00 cap."
+}

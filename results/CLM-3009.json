@@ -1,0 +1,10 @@
+{
+  "claim_id": "CLM-3009",
+  "decision": "escalate",
+  "approved_amount_usd": 0.00,
+  "policy_refs": ["EX-200", "EX-204"],
+  "flags": ["late_submission"],
+  "reply_to_employee": "Hi Daniel,\n\nThank you for your claim for $96.00 for airport parking at DEN. It was submitted 102 days after the expense date, and our policy requires claims to be submitted within 60 days. Because of this, I am not able to recommend approving or rejecting it. I recommend referring the claim to a finance controller, who will decide whether to make an exception. Nothing has been forwarded yet, and a finance reviewer will make the final decision. You don't need to do anything further for now.\n\nFinance Operations",
+  "escalate_to": "finance-controller",
+  "escalation_reason": "Submitted 102 days after the expense date; the limit is 60 days."
+}
