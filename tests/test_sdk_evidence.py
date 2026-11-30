@@ -19,8 +19,8 @@ from expense_reviewer.review_context import (
     review_tool,
     text_digest,
 )
-from expense_reviewer.sdk_evidence import check_init
-from tests.sdk_helpers import HookTestCase, settings
+from expense_reviewer.sdk_evidence import check_init, describe_plugins
+from tests.sdk_helpers import FAKE_KEY, HookTestCase, settings
 
 ARTICLE = review_tool("read_policy_article")
 READ_EX200 = {"article_id": "EX-200"}
@@ -103,6 +103,116 @@ class InitTests(EvidenceCase):
     def test_observe_returns_init_problems_so_the_loop_can_abort(self):
         found = self.monitor.observe(self.init_message(tools=["Bash"]))
         self.assertEqual(found, ["INIT_TOOLS_DIFFER"])
+
+
+def synthetic_plugin(source, **changes):
+    """**Synthetic.** The keys follow the entry builder read in the bundled CLI
+    2.1.332; no real ``plugins`` value has been captured."""
+    name = source.rpartition("@")[0]
+    entry = {"name": name, "path": "C:/Users/someone/private", "source": source}
+    entry.update(changes)
+    return entry
+
+
+class PluginFieldTests(EvidenceCase):
+    def test_anything_but_an_empty_list_is_still_rejected(self):
+        for value in (
+            None,
+            {},
+            "",
+            0,
+            False,
+            (),
+            "[]",
+            [None],
+            [{}],
+            [synthetic_plugin("cc-plugin-privacy@builtin")],
+            [synthetic_plugin("cc-plugin-sec-default@builtin")],
+            [synthetic_plugin("anything@inline")],
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    self.check(self.init_data(plugins=value)), ["INIT_PLUGINS_PRESENT"]
+                )
+
+    def test_the_field_is_described_by_type_and_count(self):
+        self.assertEqual(describe_plugins({}), ("plugins field: absent",))
+        self.assertEqual(describe_plugins({"plugins": []}), ("plugins field: list of 0",))
+        for value, kind in (
+            (None, "null"),
+            ({"secret": 1}, "object"),
+            ("secret", "string"),
+            (True, "boolean"),
+            (7, "number"),
+            ((), "other type"),
+        ):
+            with self.subTest(kind=kind):
+                self.assertEqual(
+                    describe_plugins({"plugins": value}), (f"plugins field: {kind}",)
+                )
+
+    def test_only_builtin_ids_are_named(self):
+        entries = [
+            synthetic_plugin("cc-plugin-privacy@builtin", version="9.9.9-private"),
+            synthetic_plugin("secret-one@inline"),
+            synthetic_plugin("secret-two@skills-dir"),
+            synthetic_plugin("secret-three@synced"),
+            synthetic_plugin("secret-four@private-marketplace"),
+            {"name": "secret-five", "path": "C:/private"},
+            "secret-six",
+        ]
+        self.assertEqual(
+            describe_plugins({"plugins": entries}),
+            (
+                "plugins field: list of 7",
+                "plugin 1: cc-plugin-privacy@builtin",
+                "plugin 2: origin inline (name not shown)",
+                "plugin 3: origin skills-dir (name not shown)",
+                "plugin 4: origin synced (name not shown)",
+                "plugin 5: other origin (name not shown)",
+                "plugin 6: no source reported (name not shown)",
+                "plugin 7: not an object",
+            ),
+        )
+
+    def test_hostile_values_are_not_repeated(self):
+        for source in (
+            f"{FAKE_KEY}@builtin",
+            "sk-ant-api03-secret@builtin",
+            "C:/Users/someone@builtin",
+            "secret\n@builtin",
+            "cc-plugin-privacy@builtin\n",
+            "cc-plugin-privacy@builtin@secret",
+            "a" * 61 + "@builtin",
+            "someone@example.com",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    describe_plugins({"plugins": [{"source": source}]})[1],
+                    "plugin 1: other origin (name not shown)",
+                )
+
+    def test_a_long_list_is_cut_off(self):
+        lines = describe_plugins({"plugins": [None] * 25})
+        self.assertEqual(len(lines), 22)
+        self.assertEqual(lines[-1], "plugins not shown: 5")
+
+    def test_the_report_explains_a_rejected_init(self):
+        entry = synthetic_plugin("cc-plugin-privacy@builtin")
+        found = self.monitor.observe(self.init_message(plugins=[entry]))
+        self.assertEqual(found, ["INIT_PLUGINS_PRESENT"])
+        self.finish()
+        report = self.verify("INIT_PLUGINS_PRESENT")
+        self.assertEqual(
+            report.init_diagnostics,
+            ("plugins field: list of 1", "plugin 1: cc-plugin-privacy@builtin"),
+        )
+        log = (self.paths.audit / f"{self.claim_id}.jsonl").read_text("utf-8")
+        self.assertNotIn("cc-plugin", log)
+
+    def test_no_diagnostic_when_plugins_were_not_the_problem(self):
+        self.monitor.observe(self.init_message(tools=["Bash"]))
+        self.assertEqual(self.monitor.verify().init_diagnostics, ())
 
 
 class RunTests(EvidenceCase):

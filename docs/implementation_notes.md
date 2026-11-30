@@ -699,3 +699,124 @@ None is a live test. In a scratch copy, 20 safeguards were disabled one at a tim
 each against a focused subset: 19 were caught at once. The last cancellation check
 before publication survived; a test was added for it, and the same mutation was
 then caught.
+
+## Live integration fix: `INIT_PLUGINS_PRESENT` (prompt #009.1)
+
+### What happened
+
+The first live attempt (run by the user) ended at `init`: no tool call, no
+decision, and the SDK reported zero API time, tokens and cost. Authentication and
+model availability are still unknown. The plugin entries were not recorded.
+
+`RUN_STOPPED` and `RUN_DID_NOT_SUCCEED` follow from the rejected `init`. This is
+the code path in `agent.run_review`, reproduced with the fake CLI: the loop stops
+reading, records `RUN_STOPPED` and interrupts, and the CLI's closing result is not
+a success. For the same reason the console headline reads "the SDK, the CLI or
+the API reported a failure", although our check caused the stop. The headline is
+unchanged. `INIT_PLUGINS_PRESENT` was the only `INIT_` code, so the other `init`
+expectations matched in that run.
+
+### Cause: strongly supported, not yet confirmed by a run
+
+From a static read of the bundled CLI 2.1.332, which was not executed. It is
+minified code, so this is our reading of it:
+
+- `init.plugins` lists every enabled plugin as `{name, path, source, version?}`.
+- The CLI registers plugins built into the binary, also for the `sdk-py` entry
+  point. The loader adds them to the same list.
+- A built-in is on if it reports itself available and
+  `enabledPlugins["<name>@builtin"]`, else its own default, else `true`, says so.
+- At least `cc-plugin-privacy` and `cc-plugin-agents-md` are gated by feature
+  values that default to on.
+- None of this needs user configuration. `--setting-sources=` (which the SDK does
+  send for `setting_sources=[]`) leaves out user, project and local settings.
+  `--settings` and managed policy are always read. `plugins=[]` only means that no
+  `--plugin-dir` is added.
+
+So the check expected something this CLI would not report with our options, and
+the fake CLI's `plugins: []` was an assumption of ours. **Not ruled out:** a
+plugin from managed settings, from the inherited environment (several
+`CLAUDE_CODE_*PLUGIN*` names occur in the binary), or one synced or installed in
+some other way. The comparison itself works as intended. The SDK's declared type
+also describes a list of loaded plugins.
+
+### Correction
+
+`agent.CLI_SETTINGS` is passed as `ClaudeAgentOptions.settings`. It holds only
+`enabledPlugins`, with `false` for 13 of the 15 names in the CLI's built-in list.
+`cc-plugin-sec-default` and `cc-plugin-hipaa-default` are controlled by managed
+policy and are not included. `validate_options` now requires exactly this string
+(before: no settings at all).
+
+- `check_init` is unchanged: anything but an empty list still fails. If the
+  setting has no effect or a name is missing, nothing is published.
+- The setting can only turn things off. It grants no tool, permission or hook,
+  and affects only the CLI this application starts.
+- Some of these plugins would have run code inside the CLI: the names and
+  descriptions cover tool-call hooks, telemetry and loading `AGENTS.md` files.
+  Turning them off is preferable to accepting them. `cc-plugin-privacy` is a
+  protective hook (it refuses calls that send the account's email address); our
+  agent has no shell or web tool.
+
+### Diagnostics
+
+When `plugins` is rejected, the console now prints `Init diagnostic:` lines: the
+field's type, the number of entries (at most 20 listed), and for each either an id
+of the form `letters-and-hyphens@builtin` or only its origin. Paths, versions,
+other plugin names and other values are never shown. The lines are not written to
+the audit log and have no part in the verdict.
+
+### One test change for safety
+
+`test_in_a_separate_process` redirected `.env` only in the test process. Its child
+parsed the project's `.env`, although fake environment variables overrode every
+value and `--check` cannot start a run. This did not matter before a real `.env`
+existed. The child now points `ENV_FILE` at a missing file. During this fix, one
+run of the focused tests happened before the change, so the file was parsed in
+that child's memory once; nothing from it was printed, logged or sent.
+
+### Manual check without cost (proposed, not executed)
+
+A made-up key in the environment takes precedence over `.env`. The CLI reports
+`init` before the API can accept or refuse a request, and a refused key cannot be
+billed. The run does contact the API, with the system prompt, tool definitions and
+claim id; no claim content is read unless a model answers. This is the one case
+for overriding the advice above about placeholder keys, and it is the user's
+decision. Use a new PowerShell window:
+
+```powershell
+$env:ANTHROPIC_API_KEY = "sk-ant-api03-FAKE-DIAGNOSTIC-NOT-A-KEY"
+if ($env:ANTHROPIC_API_KEY -like "*FAKE-DIAGNOSTIC*") {
+    .\.venv\Scripts\python.exe -m expense_reviewer --runtime-dir "$env:TEMP\expense-live" review CLM-3001
+}
+Remove-Item Env:ANTHROPIC_API_KEY
+```
+
+- No `INIT_` code, then `API error: authentication_failed` or HTTP 401: the fix
+  works up to authentication. (The exact wording is not verified.)
+- `INIT_PLUGINS_PRESENT`: keep the `Init diagnostic:` lines. Nothing else is
+  needed to continue the investigation.
+- Another `INIT_` code: a different expectation, possibly affected by the made-up
+  key. Keep the codes.
+
+A live review with the real key is still needed to learn anything beyond `init`.
+
+### Test results
+
+Run on 2026-11-30, Windows 11, Python 3.10.11:
+`python -m unittest discover -s tests -v` ran 567 tests (557 earlier, 10 more):
+566 passed, 0 failed, 1 skipped (the symbolic-link test).
+
+New tests cover the passed settings and their validation, the disable list against
+the bundled binary's own list (read, not run), rejection of unexpected `plugins`
+values, the diagnostic and what it withholds, and a rejected `init` through the
+command with the fake CLI. All plugin entries are **synthetic**. No test shows
+that the real CLI honours the setting.
+
+In a scratch copy without `.env`, 12 safeguards of this change and the exact tool
+list were disabled one at a time against three test modules: 12 of 12 were
+detected, and the unmutated copy passed. A first attempt timed out because the
+new command test waited for the full time limit when the plugin check was gone;
+the test now sets a 15-second limit.
+
+No live model request or CLI execution was made while preparing this fix.

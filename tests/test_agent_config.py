@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import mmap
 import os
 import subprocess
 import sys
@@ -16,7 +17,9 @@ from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITra
 
 from expense_reviewer import inbox_server
 from expense_reviewer.agent import (
+    CLI_SETTINGS,
     CLI_SWITCHES,
+    DISABLED_BUILTIN_PLUGINS,
     DISALLOWED_TOOLS,
     build_options,
     bundled_cli,
@@ -343,6 +346,14 @@ class OptionsTests(OptionsTestCase):
             "permission callback": {"can_use_tool": allow},
             "bypass flag": {"extra_args": {"dangerously-skip-permissions": None}},
             "settings": {"settings": "{}"},
+            "no settings": {"settings": None},
+            "settings file": {"settings": "settings.json"},
+            "a plugin turned on": {
+                "settings": CLI_SETTINGS.replace("false", "true", 1)
+            },
+            "added permissions": {
+                "settings": CLI_SETTINGS[:-1] + ',"permissions":{"allow":["Bash"]}}'
+            },
             "third server": {
                 "mcp_servers": {**good.mcp_servers, "other": dict(inbox)}
             },
@@ -406,8 +417,41 @@ class CommandLineTests(OptionsTestCase):
         for forbidden in ("bypassPermissions", "dangerously", "--plugin-dir",
                           "--add-dir", "--resume", "--continue", "--fallback-model"):
             self.assertNotIn(forbidden, joined)
+        self.assertEqual(self.value_after(command, "--settings"), CLI_SETTINGS)
+        self.assertEqual(command.count("--settings"), 1)
         # Windows limits a command line to 32,767 characters.
         self.assertLess(len(joined), 16_000)
+
+
+# The two built-ins that only managed policy controls.
+POLICY_ONLY_PLUGINS = ("cc-plugin-sec-default", "cc-plugin-hipaa-default")
+
+
+class BuiltinPluginTests(unittest.TestCase):
+    """What can be checked without running the CLI. That the CLI then loads no
+    plugin is **not** shown by any offline test."""
+
+    def test_the_settings_only_turn_plugins_off(self):
+        passed = json.loads(CLI_SETTINGS)
+        self.assertEqual(list(passed), ["enabledPlugins"])
+        self.assertEqual(
+            passed["enabledPlugins"],
+            {f"{name}@builtin": False for name in DISABLED_BUILTIN_PLUGINS},
+        )
+        self.assertFalse(set(POLICY_ONLY_PLUGINS) & set(DISABLED_BUILTIN_PLUGINS))
+
+    def test_the_names_are_the_bundled_clis_own_list(self):
+        """Reads the binary without running it. Fails after a CLI upgrade that
+        changes the built-in list, so that the names are read again."""
+        with open(bundled_cli(), "rb") as file:
+            with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+                start = binary.find(b'return["cc-plugin-sec-default",')
+                self.assertGreaterEqual(start, 0, "the built-in list was not found")
+                listing = binary[start : binary.find(b",...[]", start)]
+        self.assertEqual(
+            sorted(json.loads(listing[len(b"return") :] + b"]")),
+            sorted([*DISABLED_BUILTIN_PLUGINS, *POLICY_ONLY_PLUGINS]),
+        )
 
 
 class StdioEnvironmentTests(unittest.TestCase):

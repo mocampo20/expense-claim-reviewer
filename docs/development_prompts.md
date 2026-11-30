@@ -1053,3 +1053,307 @@ Report:
 
 Stop after completing offline implementation and validation.
 ````
+
+## Prompt #009.1
+
+````text
+# Prompt #009.1 — Live Integration Fix: SDK Initialization Failure
+
+## 1. Context
+
+We have completed Increment 6 (Agent Loop, Review CLI and Verified Publication).
+
+The implementation has been committed and pushed to GitHub.
+
+Previous offline validation results:
+
+- 557 automated tests.
+- 556 passed.
+- 0 failed.
+- 1 skipped (symbolic-link test).
+- 20 out of 20 targeted mutations detected.
+- No live API requests were made during development.
+
+The user has now configured a real Anthropic API key locally and purchased API credits.
+
+The first offline configuration check succeeded.
+
+## 2. Successful offline configuration check
+
+The application reported:
+
+```text
+OFFLINE CHECK. This is not a review. No client was created, no process
+was started and no model request was made.
+  Claim:             CLM-3001
+  Model:             claude-sonnet-5-5
+  Turn limit:        20
+  Budget limit:      USD 0.50 (estimated by the CLI)
+  Time limit:        300 seconds
+  Existing decision: none
+  API key:           present and well formed (not shown, not tested)
+  Allowed tools:     9 (no built-in tools)
+  MCP servers:       inbox, review (not started)
+Configuration check passed. It does not show that the key or model works,
+or that a live review would succeed.
+```
+
+## 3. First authorized live execution
+
+The user manually executed the following command from PowerShell:
+
+```powershell
+python -m expense_reviewer --runtime-dir "$env:TEMP\expense-live" review CLM-3001
+```
+
+The result was:
+
+```text
+LIVE REVIEW. Claim data is sent to the Claude API; this can cost money.
+  Claim:             CLM-3001
+  Model:             claude-sonnet-5-5
+  Turn limit:        20
+  Budget limit:      USD 0.50 (estimated by the CLI)
+  Time limit:        300 seconds
+  Existing decision: none
+
+Tool trace (as reported by the SDK; verified after the run):
+
+NOT REVIEWED: the SDK, the CLI or the API reported a failure.
+  result: error_during_execution
+  Verification codes: INIT_PLUGINS_PRESENT, RUN_DID_NOT_SUCCEED, RUN_STOPPED
+This run published no decision. Any earlier decision file is unchanged.
+Claim status now: not reviewed
+Nothing was retried.
+
+Execution metadata, as reported by the SDK:
+  Session:        1b4cd72d-cc92-4092-8f9b-80b5313caa92
+  Turns:          2
+  Duration (ms):  104
+  API time (ms):  0
+  Estimated cost: USD 0.0000
+  input_tokens: 0
+  output_tokens: 0
+  cache_creation_input_tokens: 0
+  cache_read_input_tokens: 0
+```
+
+## 4. Audit log evidence
+
+The user inspected the audit log and obtained:
+
+```json
+{"time": "2026-11-30T15:52:45Z", "session_id": "1b4cd72d-cc92-4092-8f9b-80b5313caa92", "claim_id": "CLM-3001", "event": "halted", "code": "RUN_STOPPED"}
+{"time": "2026-11-30T15:52:45Z", "session_id": "1b4cd72d-cc92-4092-8f9b-80b5313caa92", "claim_id": "CLM-3001", "event": "run_unverified", "code": "INIT_PLUGINS_PRESENT"}
+{"time": "2026-11-30T15:52:45Z", "session_id": "1b4cd72d-cc92-4092-8f9b-80b5313caa92", "claim_id": "CLM-3001", "event": "run_unverified", "code": "RUN_DID_NOT_SUCCEED"}
+{"time": "2026-11-30T15:52:45Z", "session_id": "1b4cd72d-cc92-4092-8f9b-80b5313caa92", "claim_id": "CLM-3001", "event": "run_unverified", "code": "RUN_STOPPED"}
+```
+
+The audit log does not identify which plugins were reported or their exact representation in the SDK initialization message.
+
+No tool calls were displayed.
+
+No decision was published.
+
+The SDK reported zero API time, zero tokens and zero estimated cost.
+
+Authentication and actual model availability have not yet been established.
+
+## 5. Objective
+
+Investigate the root cause of the `INIT_PLUGINS_PRESENT` verification failure and implement a minimal, evidence-based correction if possible.
+
+This is a targeted integration fix, not a new implementation increment or an opportunity to redesign the application.
+
+The goal is to allow a legitimate, properly isolated SDK initialization while preserving all existing security guarantees.
+
+## 6. Investigation requirements
+
+Inspect the relevant implementation, particularly:
+
+- `expense_reviewer/agent.py`
+- `expense_reviewer/sdk_evidence.py`
+- `expense_reviewer/config.py`
+- `expense_reviewer/hooks.py`
+- `expense_reviewer/audit.py`
+- Relevant SDK configuration and initialization tests.
+- Relevant implementation and architecture documentation.
+- Installed Claude Agent SDK interfaces and local SDK source code.
+
+Investigate the following hypotheses without assuming any of them is correct:
+
+1. Claude Agent SDK or its bundled CLI may inherit plugins from the user's Claude Code installation.
+2. The current configuration may not fully isolate plugin discovery or loading.
+3. The SDK initialization message may contain built-in components represented as plugins.
+4. Our verification logic may incorrectly interpret the structure, values or semantics of the `plugins` field.
+5. User, project or managed settings may influence initialization despite the application's intended configuration.
+6. Offline fake CLI initialization messages may not accurately represent real SDK initialization behavior.
+
+Determine, where supported by evidence:
+
+- How `ClaudeAgentOptions` controls plugins and settings.
+- How the SDK constructs the CLI command.
+- Whether `setting_sources=[]` provides the intended isolation.
+- How plugin configuration is inherited or discovered.
+- What the initialization message's `plugins` field actually represents.
+- Why `INIT_PLUGINS_PRESENT` was triggered.
+- Whether `RUN_DID_NOT_SUCCEED` and `RUN_STOPPED` are consequences of the initialization failure or independent issues.
+
+Clearly distinguish confirmed findings, hypotheses and behavior that remains unverified.
+
+## 7. Security requirements
+
+Do not resolve the failure by weakening the application's security model.
+
+Specifically:
+
+- Do not remove or bypass plugin verification.
+- Do not blindly accept non-empty plugin lists.
+- Do not introduce a permissive plugin allowlist without evidence and security justification.
+- Do not enable built-in tools.
+- Preserve the exact explicit allowlist of nine authorized MCP tools.
+- Preserve both intended MCP servers.
+- Preserve strict MCP configuration and fail-closed behavior.
+- Preserve existing hook, audit, evidence verification and publication safeguards.
+- Preserve all existing policy engine and Save Gate rules.
+- Preserve timeout, turn and budget restrictions.
+- Preserve the prohibition against automatic retries.
+- Do not allow unrestricted filesystem or shell access to the runtime agent.
+- Do not modify global Claude Code settings, installed plugins or user configuration.
+- Do not uninstall or disable the user's personal plugins globally.
+
+Any correction must be scoped to this application's runtime.
+
+## 8. Credentials and API cost restrictions
+
+IMPORTANT: A real API key is now configured locally, and the account has purchased API credits.
+
+You are NOT authorized to consume those credits.
+
+- Do not read, print, inspect or expose the real `.env` contents.
+- Do not retrieve, display or log the real API key.
+- Do not execute live model requests.
+- Do not run the application's `review` command without `--check`.
+- Do not use the user's real API credentials for diagnostics.
+- Do not initiate a real authenticated SDK review.
+- Do not use Claude Code authentication as an alternative API authentication mechanism.
+- Use isolated temporary directories, controlled environment variables and fictitious credentials for offline tests.
+- Ensure that offline tests cannot accidentally inherit real credentials and start a paid request.
+
+Inspecting installed SDK source code, local interfaces and CLI argument construction is permitted.
+
+If determining the root cause requires another real SDK execution, stop and report the exact diagnostic procedure needed. The user will decide whether to authorize and execute it separately.
+
+## 9. Diagnostic improvements
+
+If existing evidence is insufficient, implement minimal sanitized initialization diagnostics.
+
+Diagnostics should provide enough information to investigate the unexpected plugin condition without exposing sensitive information.
+
+Consider reporting, where appropriate:
+
+- Whether the plugin field was absent, null, empty or populated.
+- Its structural type.
+- The number of reported plugins.
+- Sanitized plugin identifiers, if safe and necessary.
+- Relevant initialization verification codes.
+
+Do not log:
+
+- API keys or authentication tokens.
+- Raw environment variables.
+- Full initialization payloads.
+- Full system prompts.
+- Private filesystem paths.
+- Raw user configuration.
+- Sensitive plugin configuration.
+- Unnecessary personal information.
+
+Diagnostic changes must not alter the security verdict or allow a failed run to publish a decision.
+
+## 10. Testing requirements
+
+Add targeted regression tests for the confirmed issue or any diagnostic behavior introduced.
+
+Cover relevant scenarios such as:
+
+- Legitimate initialization with no unauthorized plugins.
+- Initialization containing unexpected plugins.
+- Unexpected plugin field structures.
+- Preservation of fail-closed behavior.
+- Preservation of the exact tool allowlist.
+- No decision publication following failed initialization.
+- Diagnostic output that does not expose credentials or sensitive information.
+
+Do not invent a real SDK message structure and present it as confirmed behavior.
+
+Clearly label synthetic fixtures and assumptions.
+
+Execute the relevant focused test modules, followed by the complete regression suite:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Perform targeted mutation testing only where it provides meaningful additional assurance.
+
+The maximum is 20 mutations, not a target or minimum.
+
+Prioritize the critical initialization and security safeguards affected by this correction. Avoid redundant mutations and unnecessary execution time.
+
+Use a scratch copy for mutations and ensure the working implementation remains intact.
+
+## 11. Scope restrictions
+
+- Do not implement persistent sessions yet.
+- Do not implement Streamlit or other bonus features.
+- Do not refactor unrelated components.
+- Do not modify the original claim, employee, policy, FX or historical data.
+- Do not change expected financial outcomes.
+- Do not hardcode behavior for CLM-3001.
+- Do not introduce unnecessary dependencies.
+- Do not upgrade the SDK or other dependencies without explaining why and obtaining authorization.
+- Do not commit or push changes.
+
+Work only within the scope of the current repository and this corrective task.
+
+## 12. Documentation
+
+Append this prompt to:
+
+`docs/development_prompts.md`
+
+Document the investigation and any implemented changes in:
+
+`docs/implementation_notes.md`
+
+Update `docs/architecture.md` only if the actual architecture or security guarantees change.
+
+Keep documentation proportional to the size of this corrective task.
+
+## 13. Final report
+
+Provide a structured report containing:
+
+1. Root cause, if confirmed.
+2. Evidence supporting that conclusion.
+3. Alternative hypotheses investigated.
+4. Relevant SDK behavior discovered.
+5. Files modified and their responsibilities.
+6. Exact correction implemented, if any.
+7. Explanation of why the correction preserves security.
+8. Diagnostic improvements, if any.
+9. New regression tests.
+10. Complete regression suite results: total, passed, failed and skipped.
+11. Mutation testing results, if performed.
+12. Confirmation that no real API requests were made and no real credentials were accessed.
+13. Remaining risks and unverified assumptions.
+14. Recommended manual validation steps for the user.
+15. Whether another live execution is required to confirm the fix.
+
+If you cannot establish the root cause offline, do not guess or weaken security to make the application run.
+
+Instead, report the blocker, identify the minimum additional diagnostic information required and provide a safe manual procedure for the user.
+
+Stop after completing this corrective task. Do not proceed to the next implementation increment.
+````

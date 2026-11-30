@@ -187,6 +187,8 @@ def _print_failure(paths: Paths, claim_id: str, outcome: ReviewOutcome) -> None:
         print(f"  {safe_text(detail)}")
     if outcome.report.problems:
         print(f"  Verification codes: {', '.join(outcome.report.problems)}")
+    for line in outcome.report.init_diagnostics:
+        print(f"  Init diagnostic: {safe_text(line)}")
     print("This run published no decision. Any earlier decision file is unchanged.")
     print(_status_line(paths, claim_id))
     print("Nothing was retried.")

@@ -13,6 +13,7 @@ the live-verification list in ``docs/architecture.md`` section 12.
 """
 
 import asyncio
+import json
 import math
 import os
 import re
@@ -98,6 +99,36 @@ CLI_SWITCHES: Mapping[str, str] = {
     "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
 }
 
+# The CLI has plugins built into it. They load without any user or project
+# configuration, so ``setting_sources=[]``, ``plugins=[]`` and our own Claude
+# directory do not remove them, and some are on by default. These are the names
+# in the built-in list of CLI 2.1.332 (read from the binary, not observed in a
+# run), except ``cc-plugin-sec-default`` and ``cc-plugin-hipaa-default``: only
+# managed policy controls those two, and we do not try to override it.
+DISABLED_BUILTIN_PLUGINS: tuple[str, ...] = (
+    "cc-plugin-agents-md",
+    "cc-plugin-telemetry",
+    "cc-plugin-privacy",
+    "cc-plugin-plugin-authoring",
+    "cc-plugin-mods-guide",
+    "cc-plugin-tips",
+    "cc-plugin-mermaid",
+    "cc-plugin-responsive-mode",
+    "cc-plugin-diff",
+    "cc-plugin-promos",
+    "cc-plugin-you-should-know",
+    "cc-plugin-easel",
+    "claude-platform",
+)
+
+# The only settings passed to the CLI (``--settings``). They can only turn things
+# off. This asks the CLI not to load them; ``check_init`` still requires that the
+# CLI report no plugin at all.
+CLI_SETTINGS = json.dumps(
+    {"enabledPlugins": {f"{n}@builtin": False for n in DISABLED_BUILTIN_PLUGINS}},
+    separators=(",", ":"),
+)
+
 
 def discard_cli_diagnostics(_line: str) -> None:
     """Keep the CLI's stderr off the console: it is unsanitized text.
@@ -171,6 +202,7 @@ def build_options(
         strict_mcp_config=True,
         # Nothing from the user's or a project's configuration.
         setting_sources=[],
+        settings=CLI_SETTINGS,
         skills=[],
         plugins=[],
         add_dirs=[],
@@ -219,8 +251,9 @@ def validate_options(
         "permission bypass": options.can_use_tool is None
         and options.permission_prompt_tool_name is None
         and options.sandbox is None
-        and options.settings is None
         and options.extra_args == {},
+        # Exactly ours: any other settings could add permissions, hooks or plugins.
+        "settings": options.settings == CLI_SETTINGS,
         "mcp_servers": set(servers) == {INBOX_SERVER_NAME, REVIEW_SERVER_NAME}
         and servers.get(INBOX_SERVER_NAME)
         == stdio_config(context.paths, context.claim_id)

@@ -18,6 +18,7 @@ understood what it was given. Problems are fixed codes without any content.
 
 import math
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,6 +56,51 @@ from .save_gate import RunVerification
 EXPECTED_SERVERS = (INBOX_SERVER_NAME, REVIEW_SERVER_NAME)
 EXPECTED_PERMISSION_MODE = "dontAsk"
 EXPECTED_KEY_SOURCE = "ANTHROPIC_API_KEY"
+
+# What a plugin diagnostic may repeat. Built-in ids are names the CLI ships with;
+# letters and hyphens only, so that nothing shaped like a key or a path passes.
+_BUILTIN_PLUGIN_ID = re.compile(r"(?=.{1,60}@)[a-z]+(-[a-z]+)*@builtin")
+# Origins the SDK or CLI names for plugins that are somebody's own: no name shown.
+_PLUGIN_ORIGINS = ("inline", "skills-dir", "synced")
+_PLUGIN_ENTRIES_SHOWN = 20
+
+
+def describe_plugins(data: dict) -> tuple[str, ...]:
+    """Say what ``init`` held in ``plugins``, for a person to investigate.
+
+    Diagnostic only; ``check_init`` alone decides. Shows the type, the count, and
+    for each entry either a built-in id or only where it came from. Never a path,
+    a version, another plugin's name or any other value.
+    """
+    if "plugins" not in data:
+        return ("plugins field: absent",)
+    plugins = data["plugins"]
+    if plugins is None:
+        return ("plugins field: null",)
+    if not isinstance(plugins, list):
+        kinds = {dict: "object", str: "string", bool: "boolean"}
+        kinds.update({int: "number", float: "number"})
+        return (f"plugins field: {kinds.get(type(plugins), 'other type')}",)
+    lines = [f"plugins field: list of {len(plugins)}"]
+    for number, entry in enumerate(plugins[:_PLUGIN_ENTRIES_SHOWN], start=1):
+        lines.append(f"plugin {number}: {_describe_plugin(entry)}")
+    if len(plugins) > _PLUGIN_ENTRIES_SHOWN:
+        lines.append(f"plugins not shown: {len(plugins) - _PLUGIN_ENTRIES_SHOWN}")
+    return tuple(lines)
+
+
+def _describe_plugin(entry: object) -> str:
+    if not isinstance(entry, dict):
+        return "not an object"
+    source = entry.get("source")
+    if not isinstance(source, str):
+        return "no source reported (name not shown)"
+    if _BUILTIN_PLUGIN_ID.fullmatch(source):
+        return source
+    origin = source.rpartition("@")[2]
+    if origin in _PLUGIN_ORIGINS:
+        return f"origin {origin} (name not shown)"
+    return "other origin (name not shown)"
 
 
 def check_init(
@@ -107,6 +153,8 @@ class RunReport:
     result_subtype: str | None
     num_turns: int | None
     total_cost_usd: float | None
+    # Sanitized lines about a rejected ``init``; they never affect the verdict.
+    init_diagnostics: tuple[str, ...] = ()
 
     @property
     def verified(self) -> bool:
@@ -152,6 +200,7 @@ class RunMonitor:
         self._initialized = False
         self._problems: list[str] = []
         self._assistant_errors: list[str] = []
+        self._init_diagnostics: tuple[str, ...] = ()
 
     @property
     def result(self) -> ResultMessage | None:
@@ -172,7 +221,10 @@ class RunMonitor:
         if isinstance(message, SystemMessage):
             if message.subtype == "init":
                 self._initialized = True
-                self._problems += check_init(message.data, self._hooks, self._settings)
+                found = check_init(message.data, self._hooks, self._settings)
+                self._problems += found
+                if "INIT_PLUGINS_PRESENT" in found:
+                    self._init_diagnostics = describe_plugins(message.data)
         elif isinstance(message, AssistantMessage):
             self._observe_assistant(message)
         elif isinstance(message, UserMessage):
@@ -240,6 +292,7 @@ class RunMonitor:
             result_subtype=None if result is None else result.subtype,
             num_turns=None if result is None else result.num_turns,
             total_cost_usd=None if result is None else result.total_cost_usd,
+            init_diagnostics=self._init_diagnostics,
         )
 
     def _check_result(self, problems: list[str]) -> ResultMessage | None:

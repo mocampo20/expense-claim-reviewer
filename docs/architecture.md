@@ -3,8 +3,9 @@
 Status: design document. Increments 1 to 6 (intake, policy engine, save gate,
 both MCP servers, SDK options, hooks, audit, run verification, the review loop
 and verified publication) are implemented; see `implementation_notes.md`. The rest
-is proposed. Increment 6 was validated **offline only**: no live agent has run, so
-nothing here proves how the Claude CLI or a model behaves.
+is proposed. Increment 6 was validated **offline only**. One live attempt since
+then stopped at `init`, with no tool call and no reported API use (section 12), so
+nothing here proves how a model behaves, or the CLI beyond that point.
 
 Baseline: Windows, Python 3.10.11, `claude-agent-sdk` 0.2.189 (bundled Claude
 Code CLI 2.1.332), `mcp` 2.3.0 (installed as an SDK dependency).
@@ -359,7 +360,8 @@ the claim id and the task**, not claim text or policy text.
 | `permission_mode` | `"dontAsk"` | Denies anything not pre-approved. |
 | `mcp_servers` + `strict_mcp_config` | Two servers, `True` | Ignores any other MCP configuration. |
 | `setting_sources` | `[]` | No user/project settings, hooks or CLAUDE.md. |
-| `skills`, `plugins`, `agents` | Empty | No extra capabilities. |
+| `skills`, `plugins`, `agents` | Empty | No extra capabilities. These do **not** cover plugins built into the CLI. |
+| `settings` | Exactly `CLI_SETTINGS`: `enabledPlugins` with `false` for 13 built-in plugin ids, nothing else | The CLI turns some built-ins on by default, whatever the two rows above say. **[Read statically in CLI 2.1.332]**, **[Verify]** (V22). `--setting-sources=` does not exclude `--settings`. |
 | `verbatim_prompts` | `True` | Stops `@path` expansion and slash commands in follow-up text, which could otherwise read a local file. |
 | `hooks` | Section 7 | Guard and audit. |
 | `max_turns` / `max_budget_usd` | From configuration; **final values pending** | Bounded loop. Startup fails if unset or not positive. |
@@ -1109,6 +1111,11 @@ Added by increment 6, also needing a live run:
 | V19 | The CLI honours `CLAUDE_CODE_MAX_RETRIES=0` and the non-streaming fallback switch (names found, and the first read statically, in the bundled binary). | Document the CLI's own retries; the application still adds none. |
 | V20 | Limits end with `error_max_turns` or `error_max_budget_usd`, and an interrupt is answered, ideally with a result that reports usage. | The run still fails closed, possibly with a less precise reason or no usage. |
 | V21 | A successful run reports a cost, one result message and no `terminal_reason` of an abort. | Runs fail closed until the expectation is corrected from observation. |
+| V22 | With `CLI_SETTINGS`, `init` reports an empty `plugins` list. | The run still fails closed and names any built-in id. Investigate each one; do not add an allow-list or drop the check. `cc-plugin-sec-default` and `cc-plugin-hipaa-default` are left to managed policy and expected to be unavailable on an unmanaged machine (unverified). |
+
+One live attempt (CLI 2.1.332, before `CLI_SETTINGS`) rejected `init` with
+`INIT_PLUGINS_PRESENT` and no other `INIT_` code. So in that run the other
+expectations of V15 matched; the plugin entries themselves were not recorded.
 
 ## 13. Design decisions
 

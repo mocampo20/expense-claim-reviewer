@@ -175,8 +175,16 @@ class OfflineCheckTests(ReviewCommandCase):
             for name, value in REAL_ENVIRONMENT.items()
             if not name.upper().startswith(("ANTHROPIC_", "CLAUDE", "REVIEW_"))
         }
+        # What ``python -m expense_reviewer`` does, after pointing the child away
+        # from the developer's .env: a patch in this process does not reach it.
+        entry = (
+            "import pathlib, runpy, sys\n"
+            "from expense_reviewer import config\n"
+            "config.ENV_FILE = pathlib.Path(sys.argv.pop(1))\n"
+            "runpy.run_module('expense_reviewer', run_name='__main__')\n"
+        )
         result = subprocess.run(
-            [sys.executable, "-m", "expense_reviewer",
+            [sys.executable, "-c", entry, str(self.root / "no.env"),
              "--runtime-dir", str(self.runtime), "review", CLAIM, "--check"],
             cwd=PROJECT_ROOT, env={**clean, **environment()},
             capture_output=True, text=True, timeout=60,
@@ -248,6 +256,51 @@ class LiveCommandTests(ReviewCommandCase):
         )
         self.assertIn("COST_UNKNOWN", out)
         self.assertIn("Estimated cost: not reported", out)
+
+    def test_a_plugin_at_init_stops_the_run_and_is_described_safely(self):
+        """**Synthetic** plugin entries and wind-down result. The fake CLI does
+        nothing after ``init``: the host interrupts as soon as it sees it."""
+
+        async def with_plugins(driver):
+            await driver.init(
+                plugins=[
+                    {
+                        "name": "cc-plugin-privacy",
+                        "path": "C:/Users/someone/private-path",
+                        "source": "cc-plugin-privacy@builtin",
+                    },
+                    {
+                        "name": "personal-plugin-name",
+                        "path": FAKE_KEY,
+                        "source": "personal-plugin-name@personal-market",
+                    },
+                ]
+            )
+
+        # If the host did not stop at ``init``, fail soon rather than wait.
+        self.use_environment(environment(REVIEW_TIMEOUT_SECONDS="15"))
+        self.play(
+            with_plugins,
+            result_on_interrupt={
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "total_cost_usd": 0,
+            },
+        )
+        code, out, err = self.review()
+        self.assertEqual(code, review_cli.EXIT_SDK)
+        for expected in (
+            "INIT_PLUGINS_PRESENT, RUN_DID_NOT_SUCCEED, RUN_STOPPED",
+            "Init diagnostic: plugins field: list of 2",
+            "Init diagnostic: plugin 1: cc-plugin-privacy@builtin",
+            "Init diagnostic: plugin 2: other origin (name not shown)",
+            "published no decision",
+        ):
+            self.assertIn(expected, out)
+        for private in ("personal", "private-path", "someone", FAKE_KEY):
+            self.assertNotIn(private, out + err)
+        self.assertEqual(self.clis[0].interrupts, 1)
+        self.assertEqual(list(self.paths.outbox.rglob("*.json")), [])
 
     def test_limit(self):
         out = self.assert_failure(
