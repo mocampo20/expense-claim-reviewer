@@ -11,7 +11,7 @@ from mcp.client.stdio import stdio_client
 from expense_reviewer.inbox_server import claim_payload, stdio_config
 from expense_reviewer.review_context import ReviewContext
 from expense_reviewer.review_server import build_review_server
-from tests.gate_helpers import GateTestCase, proposal_for
+from tests.gate_helpers import GateTestCase, proposal_for, verified_for
 
 
 def payload_of(result):
@@ -126,4 +126,9 @@ class ReviewToolTestCase(GateTestCase, unittest.IsolatedAsyncioTestCase):
 
     def assert_nothing_saved(self):
         self.assertEqual(self.runtime_files(), {})
-        self.assertIsNone(self.context.saved)
+        self.assertIsNone(self.context.pending)
+        self.assertIsNone(self.context.published)
+
+    def publish(self):
+        """What the host does after verifying a run; no run is verified here."""
+        return self.context.publish(verified_for(self.context))

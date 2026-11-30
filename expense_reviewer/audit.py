@@ -34,6 +34,9 @@ EVENTS = frozenset(
         "inconsistent",  # the SDK's account does not hold together
         "run_verified",
         "run_unverified",
+        "halted",  # the host stopped the run
+        "published",  # a verified decision was written
+        "publish_failed",  # a verified decision could not be written
     )
 )
 

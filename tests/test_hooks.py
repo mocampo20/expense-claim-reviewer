@@ -177,7 +177,7 @@ class GuardTests(HookCase):
         text, is_error = await self.execute(SAVE, self.save_input())
         self.assertTrue(is_error)
         self.assertIn("SAVE_LIMIT", text)
-        self.assertIsNone(self.context.saved)
+        self.assertIsNone(self.context.pending)
         self.assertFalse(self.paths.outbox.exists() or self.paths.reviews.exists())
 
     async def test_other_denials_do_not_count_as_saves(self):

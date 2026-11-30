@@ -1,9 +1,17 @@
 """The save gate: the only supported way to write a decision.
 
 The gate reloads the claim and reference data, runs the policy engine again and
-saves only a proposal that agrees with that fresh result. The decision, amount,
+accepts only a proposal that agrees with that fresh result. The decision, amount,
 flags, references, target and reason written to the outbox come from the fresh
 result; only the reply text comes from the proposal.
+
+It works in two steps:
+
+* ``check`` validates a proposal and writes **nothing**. The result is a pending
+  decision that exists only in memory.
+* ``publish`` needs the verification of the finished run. It repeats every check
+  against the files as they are now, requires exactly the same decision, and only
+  then writes it, stamped with that verification.
 
 Trust boundary: ``proposal`` is untrusted, normally model output. ``claim_id``,
 ``facts``, ``evaluation``, ``expected_revision`` and ``host_warnings`` must come
@@ -14,8 +22,9 @@ the ``save_decision`` tool enforces the evidence preconditions before calling it
 (``review_context.py``).
 """
 
+import copy
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
@@ -60,6 +69,39 @@ class SavedDecision:
     reviewer_warnings: tuple[str, ...]  # internal; not for the employee
 
 
+@dataclass(frozen=True)
+class RunVerification:
+    """What is known about a verified run. Only host code builds it, normally
+    through ``RunReport.verification``."""
+
+    session_id: str
+    model: str
+    result_subtype: str
+    num_turns: int | None
+    total_cost_usd: float | None
+
+
+@dataclass(frozen=True)
+class ValidatedDecision:
+    """A proposal that passed every check. It is **not** a saved decision."""
+
+    claim_id: str
+    expected_revision: int
+    deliverable: Deliverable
+    reviewer_warnings: tuple[str, ...]
+    # What the checks ran on, copied, so that ``publish`` can repeat them.
+    facts: object
+    evaluation: Evaluation
+    proposal: object
+    host_warnings: tuple[str, ...]
+    record: dict
+
+    @property
+    def revision(self) -> int:
+        """The revision this decision would get if published."""
+        return self.expected_revision + 1
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -100,7 +142,7 @@ class SaveGate:
         except StorageError as error:
             raise GateError("CLAIM_UNREADABLE", [str(error)]) from None
 
-    def save(
+    def check(
         self,
         claim_id: str,
         facts: object,
@@ -109,8 +151,9 @@ class SaveGate:
         *,
         expected_revision: int,
         host_warnings: tuple[str, ...] = (),
-    ) -> SavedDecision:
-        """Validate ``proposal`` and save it, or raise GateError and save nothing."""
+    ) -> ValidatedDecision:
+        """Validate ``proposal`` or raise GateError. Writes nothing either way."""
+        facts, proposal = copy.deepcopy(facts), copy.deepcopy(proposal)
         claim = self._load_claim(claim_id)
         try:
             proposed = DecisionProposal.model_validate(proposal)
@@ -174,20 +217,75 @@ class SaveGate:
         except ValidationError as error:
             raise GateError("INVARIANT_VIOLATED", describe_errors(error)) from None
 
+        # A decision that could not be published now is refused now.
+        if self.current_revision(claim_id) != expected_revision:
+            raise GateError(
+                "REVISION_CONFLICT", [f"{claim_id}: the saved decision has changed"]
+            )
         warnings = (
             *authoritative.review_warnings,
             *tripwire_warnings,
             *host_warnings,
         )
         record = {
-            "saved_at": format_timestamp(self._clock()),
             "evaluation": authoritative.model_dump(mode="json"),
             "facts": parsed.model_dump(mode="json"),
             "reviewer_warnings": list(warnings),
         }
+        return ValidatedDecision(
+            claim_id=claim.id,
+            expected_revision=expected_revision,
+            deliverable=deliverable,
+            reviewer_warnings=warnings,
+            facts=facts,
+            evaluation=evaluation,
+            proposal=proposal,
+            host_warnings=host_warnings,
+            record=record,
+        )
+
+    def publish(
+        self, pending: ValidatedDecision, verification: RunVerification
+    ) -> SavedDecision:
+        """Write a pending decision of a verified run, or raise GateError.
+
+        On a GateError nothing new is saved and any earlier decision is unchanged.
+        """
+        if not (
+            isinstance(verification, RunVerification)
+            and isinstance(verification.session_id, str)
+            and verification.session_id
+        ):
+            raise GateError("NOT_VERIFIED", ["there is no verification for this run"])
+        fresh = self.check(
+            pending.claim_id,
+            pending.facts,
+            pending.evaluation,
+            pending.proposal,
+            expected_revision=pending.expected_revision,
+            host_warnings=pending.host_warnings,
+        )
+        if fresh.deliverable.to_json() != pending.deliverable.to_json():
+            raise GateError(
+                "PENDING_DECISION_CHANGED",
+                ["the checks no longer give the pending decision"],
+            )
+        saved_at = format_timestamp(self._clock())
+        record = {
+            "saved_at": saved_at,
+            **fresh.record,
+            "verification": {
+                "status": "verified",
+                "verified_at": saved_at,
+                **asdict(verification),
+            },
+        }
         try:
             revision = self._decisions.write(
-                claim.id, deliverable.to_json(), record, expected_revision
+                fresh.claim_id,
+                fresh.deliverable.to_json(),
+                record,
+                fresh.expected_revision,
             )
         except RevisionConflict as error:
             raise GateError("REVISION_CONFLICT", [str(error)]) from None
@@ -195,4 +293,29 @@ class SaveGate:
             raise GateError("DECISION_INCONSISTENT", [str(error)]) from None
         except StorageError as error:
             raise GateError("WRITE_FAILED", [str(error)]) from None
-        return SavedDecision(revision, deliverable, warnings)
+        return SavedDecision(revision, fresh.deliverable, fresh.reviewer_warnings)
+
+    def save(
+        self,
+        claim_id: str,
+        facts: object,
+        evaluation: Evaluation,
+        proposal: object,
+        *,
+        verification: RunVerification,
+        expected_revision: int,
+        host_warnings: tuple[str, ...] = (),
+    ) -> SavedDecision:
+        """``check`` and ``publish`` at once, for a caller that holds a verification.
+
+        A review run never uses this: it is verified only after its tools ran.
+        """
+        pending = self.check(
+            claim_id,
+            facts,
+            evaluation,
+            proposal,
+            expected_revision=expected_revision,
+            host_warnings=host_warnings,
+        )
+        return self.publish(pending, verification)

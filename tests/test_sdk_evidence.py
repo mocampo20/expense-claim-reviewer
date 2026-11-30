@@ -40,7 +40,7 @@ class EvidenceCase(HookTestCase):
             for code in expected:
                 self.assertIn(code, report.problems)
             self.assertFalse(report.verified)
-            self.assertFalse(report.reviewed)
+            self.assertFalse(report.publishable)
         else:
             self.assertEqual(report.problems, ())
         return report
@@ -109,7 +109,7 @@ class RunTests(EvidenceCase):
     async def test_a_consistent_run_is_reviewed(self):
         await self.full_review()
         report = self.verify()
-        self.assertTrue(report.reviewed)
+        self.assertTrue(report.publishable)
         self.assertEqual(report.total_cost_usd, 0.05)
         events = [r["event"] for r in self.audit_records()]
         self.assertEqual(events[-1], "run_verified")
@@ -125,7 +125,7 @@ class RunTests(EvidenceCase):
         self.finish()
         report = self.verify()
         self.assertTrue(report.verified)
-        self.assertFalse(report.reviewed)
+        self.assertFalse(report.publishable)
 
     async def test_refusals_and_failures_do_not_break_a_consistent_run(self):
         self.begin()

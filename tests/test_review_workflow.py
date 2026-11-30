@@ -18,6 +18,7 @@ from expense_reviewer.review_context import (
 )
 from expense_reviewer.review_server import build_review_server
 from expense_reviewer.save_gate import GateError
+from expense_reviewer.storage import ClaimStore
 from tests.gate_helpers import TRIPWIRE_NOTES, proposal_for
 from tests.mcp_helpers import ReviewToolTestCase
 from tests.sample_facts import SAMPLE_FACTS
@@ -274,7 +275,19 @@ class SaveToolTests(ReviewToolTestCase):
         self.start()
         proposal = await self.ready_to_save()
         data = await self.ok("save_decision", proposal)
-        self.assertEqual(data, {"ok": True, "saved": True, "revision": 1})
+        self.assertEqual(
+            data,
+            {"ok": True, "accepted": True, "status": "pending_verification",
+             "proposed_revision": 1},
+        )
+        # Accepted is not saved: nothing is on disk and nothing can be read back.
+        self.assertEqual(self.runtime_files(), {})
+        self.assertIsNone(self.context.published)
+        self.assertEqual(
+            ClaimStore(self.paths).review_status(self.claim_id), "not reviewed"
+        )
+        await self.refused("get_saved_decision", self.claim_args(), "DECISION_PENDING")
+        self.publish()
         saved = json.loads(
             (self.paths.outbox / f"{self.claim_id}.json").read_text(encoding="utf-8")
         )
@@ -284,7 +297,7 @@ class SaveToolTests(ReviewToolTestCase):
              "reply_to_employee", "escalate_to"],
         )
         self.assertEqual(saved["approved_amount_usd"], 198.00)
-        self.assertEqual(self.context.saved.revision, 1)
+        self.assertEqual(self.context.published.revision, 1)
         self.assertEqual(
             self.context.ledger.entries[-1].tool_name, "mcp__review__save_decision"
         )
@@ -302,7 +315,7 @@ class SaveToolTests(ReviewToolTestCase):
         proposal = await self.ready_to_save()
         recorded = self.context.latest_evaluation
         with mock.patch.object(
-            self.context.gate, "save", wraps=self.context.gate.save
+            self.context.gate, "check", wraps=self.context.gate.check
         ) as save:
             await self.ok("save_decision", proposal)
         arguments, keywords = save.call_args
@@ -434,6 +447,11 @@ class SaveToolTests(ReviewToolTestCase):
         self.start()
         proposal = await self.ready_to_save()
         await self.ok("save_decision", proposal)
+        pending = self.context.pending
+        await self.refused("save_decision", proposal, "SAVE_LIMIT")
+        self.assertIs(self.context.pending, pending)
+        self.assertEqual(self.runtime_files(), {})
+        self.publish()
         before = self.runtime_files()
         await self.refused("save_decision", proposal, "SAVE_LIMIT")
         self.assertEqual(self.runtime_files(), before)
@@ -467,16 +485,28 @@ class SaveToolTests(ReviewToolTestCase):
         self.start()
         await self.refused("get_saved_decision", self.claim_args(), "NO_DECISION")
 
-    async def test_write_failure_is_sanitized(self):
+    async def test_publication_write_failure_leaves_nothing(self):
         self.start()
-        proposal = await self.ready_to_save()
+        await self.ok("save_decision", await self.ready_to_save())
         with mock.patch(
             "expense_reviewer.storage.replace_file_atomically",
             side_effect=OSError(13, f"denied {self.root}"),
-        ):
-            error = await self.refused("save_decision", proposal, "WRITE_FAILED")
-        self.assertEqual(error["message"], "the decision could not be written")
-        self.assertIsNone(self.context.saved)
+        ), self.assertRaises(GateError) as caught:
+            self.publish()
+        self.assertEqual(caught.exception.code, "WRITE_FAILED")
+        self.assertIsNone(self.context.published)
+        self.assertEqual(self.runtime_files(), {})
+
+    async def test_an_unverified_decision_is_not_quoted(self):
+        self.start()
+        self.save(self.case)
+        record = self.paths.reviews / self.claim_id / "r1.json"
+        content = json.loads(record.read_text("utf-8"))
+        del content["verification"]
+        record.write_text(json.dumps(content), "utf-8")
+        await self.refused(
+            "get_saved_decision", self.claim_args(), "DECISION_UNVERIFIED"
+        )
 
     async def test_changed_classification_warns_the_reviewer_only(self):
         self.start()
@@ -495,6 +525,7 @@ class SaveToolTests(ReviewToolTestCase):
         )
         result = await self.ok("save_decision", proposal)
         self.assertNotIn("changed between", json.dumps(result))
+        self.publish()
         record = (self.paths.reviews / self.claim_id / "r1.json").read_text("utf-8")
         self.assertIn("changed between evaluations", record)
         stored = await self.ok("get_saved_decision", self.claim_args())

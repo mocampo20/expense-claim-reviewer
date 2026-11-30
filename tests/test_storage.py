@@ -1,4 +1,5 @@
 import os
+import shutil
 import unittest
 from decimal import Decimal
 from unittest import mock
@@ -16,7 +17,7 @@ from expense_reviewer.storage import (
     load_reference_keys,
     read_json,
 )
-from tests.helpers import RuntimeTestCase, claim_data
+from tests.helpers import VERIFIED_RECORD, RuntimeTestCase, claim_data
 
 
 class StoreTestCase(RuntimeTestCase):
@@ -186,8 +187,10 @@ class PathSafetyTests(StoreTestCase):
 
 
 class ReviewStatusTests(StoreTestCase):
-    def status(self, text):
-        self.write(f"runtime/outbox/{self.claim.id}.json", text)
+    def status(self, text, record=VERIFIED_RECORD):
+        """The status of a decision whose record matches it."""
+        shutil.rmtree(self.runtime, ignore_errors=True)
+        storage.DecisionStore(self.paths).write(self.claim.id, text, record, 0)
         return self.store.review_status(self.claim.id)
 
     def test_not_reviewed(self):
@@ -196,6 +199,30 @@ class ReviewStatusTests(StoreTestCase):
     def test_reviewed(self):
         text = '{"claim_id": "CLM-TEST-0001", "decision": "needs_info"}'
         self.assertEqual(self.status(text), "reviewed: needs_info")
+
+    def test_a_decision_without_a_verification_stamp_is_not_reviewed(self):
+        text = '{"claim_id": "CLM-TEST-0001", "decision": "approve"}'
+        for record in (
+            {},
+            {"verification": None},
+            {"verification": {"status": "pending", "session_id": "s"}},
+            {"verification": {"status": "verified"}},
+            {"verification": {"status": "verified", "session_id": ""}},
+        ):
+            with self.subTest(record=record):
+                self.assertEqual(self.status(text, record), "unverified decision")
+
+    def test_a_decision_that_does_not_match_a_record_is_not_reviewed(self):
+        text = '{"claim_id": "CLM-TEST-0001", "decision": "approve"}'
+        self.write(f"runtime/outbox/{self.claim.id}.json", text)
+        self.assertEqual(
+            self.store.review_status(self.claim.id), "decision inconsistent"
+        )
+        self.assertEqual(self.status(text), "reviewed: approve")
+        self.write(f"runtime/outbox/{self.claim.id}.json", text + " ")
+        self.assertEqual(
+            self.store.review_status(self.claim.id), "decision inconsistent"
+        )
 
     def test_unreadable(self):
         for text in ("{", "[]", '{"claim_id": "CLM-TEST-0002", "decision": "approve"}',

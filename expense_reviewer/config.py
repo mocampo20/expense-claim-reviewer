@@ -18,16 +18,19 @@ API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
 MODEL_VARIABLE = "REVIEW_MODEL"
 MAX_TURNS_VARIABLE = "REVIEW_MAX_TURNS"
 MAX_BUDGET_VARIABLE = "REVIEW_MAX_BUDGET_USD"
+TIMEOUT_VARIABLE = "REVIEW_TIMEOUT_SECONDS"
 SETTING_VARIABLES = (
     API_KEY_VARIABLE,
     MODEL_VARIABLE,
     MAX_TURNS_VARIABLE,
     MAX_BUDGET_VARIABLE,
+    TIMEOUT_VARIABLE,
 )
 
 # Technical bounds against typing mistakes; they are not policy.
 MAX_TURNS_CEILING = 100
 MAX_BUDGET_CEILING_USD = Decimal("50")
+MAX_TIMEOUT_CEILING_SECONDS = 3600
 
 # Variables that would let the Claude CLI use another credential, provider or
 # endpoint, or run something around a subprocess. The application authenticates
@@ -53,6 +56,7 @@ CONFLICTING_VARIABLES = (
 _MODEL_PATTERN = re.compile(r"claude-[a-z0-9][a-z0-9.-]{0,79}")
 _TURNS_PATTERN = re.compile(r"[0-9]{1,3}")
 _BUDGET_PATTERN = re.compile(r"[0-9]{1,3}(\.[0-9]{1,2})?")
+_TIMEOUT_PATTERN = re.compile(r"[0-9]{1,4}")
 _API_KEY_PATTERN = re.compile(r"[\x21-\x7e]{8,512}")
 # Claude Code login tokens; the application must not run on them.
 _LOGIN_TOKEN_PREFIX = "sk-ant-oat"
@@ -146,6 +150,7 @@ class ReviewSettings:
     model: str
     max_turns: int
     max_budget_usd: Decimal
+    timeout_seconds: int  # wall clock for connecting and the whole run
 
     def __post_init__(self) -> None:
         key = self.api_key
@@ -176,6 +181,13 @@ class ReviewSettings:
             raise ConfigError(
                 f"{MAX_BUDGET_VARIABLE} must be a number above 0 and at most "
                 f"{MAX_BUDGET_CEILING_USD}"
+            )
+        if type(self.timeout_seconds) is not int or not (
+            0 < self.timeout_seconds <= MAX_TIMEOUT_CEILING_SECONDS
+        ):
+            raise ConfigError(
+                f"{TIMEOUT_VARIABLE} must be a whole number from 1 to "
+                f"{MAX_TIMEOUT_CEILING_SECONDS}"
             )
 
 
@@ -228,11 +240,14 @@ def load_settings(
         raise ConfigError(
             f"{MAX_BUDGET_VARIABLE} must be a plain positive amount such as 1.00"
         )
+    if not _TIMEOUT_PATTERN.fullmatch(values[TIMEOUT_VARIABLE]):
+        raise ConfigError(f"{TIMEOUT_VARIABLE} must be a positive whole number")
     return ReviewSettings(
         api_key=SecretText(values[API_KEY_VARIABLE]),
         model=values[MODEL_VARIABLE],
         max_turns=int(values[MAX_TURNS_VARIABLE]),
         max_budget_usd=Decimal(values[MAX_BUDGET_VARIABLE]),
+        timeout_seconds=int(values[TIMEOUT_VARIABLE]),
     )
 
 

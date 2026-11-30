@@ -15,6 +15,8 @@ from expense_reviewer.cli import main
 from expense_reviewer.config import PROJECT_ROOT, Paths
 
 SAMPLE_FILE = PROJECT_ROOT / "data" / "claims.json"
+# The least a review record needs for its decision to count as reviewed.
+VERIFIED_RECORD = {"verification": {"status": "verified", "session_id": "test-session"}}
 
 
 def claim_data(**changes):

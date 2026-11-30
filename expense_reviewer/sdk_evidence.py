@@ -1,16 +1,16 @@
 """Check a run against what the SDK reported (architecture section 6.1).
 
 Three accounts of the same run must agree: the message stream, what the hooks saw
-and the host execution ledger. The later agent loop must:
+and the host execution ledger. The agent loop (``agent.py``):
 
-1. pass every SDK message to ``observe`` and stop the run as soon as it returns
+1. passes every SDK message to ``observe`` and stops the run as soon as it returns
    problems (in particular for the ``init`` message);
-2. call ``verify`` once, after the ``ResultMessage``;
-3. treat the claim as reviewed only if ``RunReport.reviewed`` is true.
+2. calls ``verify`` once, after the client has disconnected;
+3. publishes the pending decision only if ``RunReport.publishable`` is true.
 
 Anything missing or inconsistent is a problem. Verification happens after the
-tools ran, so a decision may already be in the outbox when a run fails it; the
-caller must then report that decision as unverified.
+tools ran, which is why ``save_decision`` only stages a decision: a run that
+fails here has written nothing to the outbox.
 
 What this cannot show: that the CLI reports honestly, or that the model
 understood what it was given. Problems are fixed codes without any content.
@@ -50,6 +50,7 @@ from .review_context import (
     payload_digest,
     text_digest,
 )
+from .save_gate import RunVerification
 
 EXPECTED_SERVERS = (INBOX_SERVER_NAME, REVIEW_SERVER_NAME)
 EXPECTED_PERMISSION_MODE = "dontAsk"
@@ -102,7 +103,7 @@ def check_init(
 class RunReport:
     session_id: str
     problems: tuple[str, ...]  # fixed codes; empty means the accounts agree
-    saved: bool  # the host holds a decision saved in this run
+    proposed: bool  # the host holds a decision accepted in this run
     result_subtype: str | None
     num_turns: int | None
     total_cost_usd: float | None
@@ -112,9 +113,22 @@ class RunReport:
         return not self.problems
 
     @property
-    def reviewed(self) -> bool:
-        """A run succeeds only if it verified and a decision was saved."""
-        return self.verified and self.saved
+    def publishable(self) -> bool:
+        """The run verified and holds an accepted decision. The claim counts as
+        reviewed only once that decision has also been published."""
+        return self.verified and self.proposed
+
+    def verification(self, model: str) -> RunVerification:
+        """The stamp for publication; refused unless the run may publish."""
+        if not self.publishable:
+            raise ValueError("this run may not publish a decision")
+        return RunVerification(
+            session_id=self.session_id,
+            model=model,
+            result_subtype=self.result_subtype,
+            num_turns=self.num_turns,
+            total_cost_usd=self.total_cost_usd,
+        )
 
 
 @dataclass(frozen=True)
@@ -137,6 +151,18 @@ class RunMonitor:
         self._result_messages: list[ResultMessage] = []
         self._initialized = False
         self._problems: list[str] = []
+        self._assistant_errors: list[str] = []
+
+    @property
+    def result(self) -> ResultMessage | None:
+        """The run's result message, if exactly one arrived."""
+        found = self._result_messages
+        return found[0] if len(found) == 1 else None
+
+    @property
+    def assistant_errors(self) -> tuple[str, ...]:
+        """The SDK's error categories seen on assistant messages."""
+        return tuple(self._assistant_errors)
 
     # --- Observing -------------------------------------------------------------
 
@@ -164,6 +190,7 @@ class RunMonitor:
             self._problems.append("MESSAGE_SESSION_DIFFERS")
         if message.error is not None:
             self._problems.append("ASSISTANT_ERROR")
+            self._assistant_errors.append(message.error)
         for block in message.content:
             if isinstance(block, (ServerToolUseBlock, ServerToolResultBlock)):
                 self._problems.append("SERVER_TOOL_USED")
@@ -199,7 +226,7 @@ class RunMonitor:
         successes = self._check_calls(problems)
         self._check_ledger(successes, problems)
         saves = [s for s in successes.values() if s.tool_name == SAVE_DECISION_TOOL]
-        if len(saves) != (0 if self._context.saved is None else 1):
+        if len(saves) != (0 if self._context.pending is None else 1):
             problems.append("SAVE_NOT_CONFIRMED")
         # Last, so that problems the hooks found at any time are included.
         problems += self._hooks.problems
@@ -209,7 +236,7 @@ class RunMonitor:
         return RunReport(
             session_id=self._context.session_id,
             problems=tuple(dict.fromkeys(problems)),
-            saved=self._context.saved is not None,
+            proposed=self._context.pending is not None,
             result_subtype=None if result is None else result.subtype,
             num_turns=None if result is None else result.num_turns,
             total_cost_usd=None if result is None else result.total_cost_usd,
@@ -220,7 +247,12 @@ class RunMonitor:
             problems.append("RESULT_MESSAGE_COUNT")
             return None
         result = self._result_messages[0]
-        if result.subtype != "success" or result.is_error is not False:
+        if (
+            result.subtype != "success"
+            or result.is_error is not False
+            or result.terminal_reason in ("aborted_streaming", "aborted_tools")
+            or result.deferred_tool_use is not None
+        ):
             problems.append("RUN_DID_NOT_SUCCEED")  # limits, API errors, aborts
         if result.session_id != self._context.session_id:
             problems.append("RESULT_SESSION_DIFFERS")

@@ -1,9 +1,10 @@
 # Expense Claim Reviewer: Architecture
 
-Status: design document. Increments 1 to 5 (intake, policy engine, save gate,
-both MCP servers, SDK options, hooks, audit and run verification) are
-implemented; see `implementation_notes.md`. The rest is proposed. No live agent
-has run, so nothing here proves how the Claude CLI behaves.
+Status: design document. Increments 1 to 6 (intake, policy engine, save gate,
+both MCP servers, SDK options, hooks, audit, run verification, the review loop
+and verified publication) are implemented; see `implementation_notes.md`. The rest
+is proposed. Increment 6 was validated **offline only**: no live agent has run, so
+nothing here proves how the Claude CLI or a model behaves.
 
 Baseline: Windows, Python 3.10.11, `claude-agent-sdk` 0.2.189 (bundled Claude
 Code CLI 2.1.332), `mcp` 2.3.0 (installed as an SDK dependency).
@@ -61,9 +62,13 @@ Data flow of one review:
    `find_related_claims` in any order. Hooks audit each call.
 4. The model calls `evaluate_claim` with its extracted facts. Code validates them,
    applies the ordered checks and returns an evaluation.
-5. The model drafts the reply and calls `save_decision`. Code recomputes, validates
-   and writes `outbox/<id>.json` plus a separate internal record, or returns an error the model can correct.
-6. The CLI displays the **saved file**, not the model's description of it.
+5. The model drafts the reply and calls `save_decision`. Code recomputes and
+   validates, then **holds the decision in memory**, or returns an error the model
+   can correct. Nothing is written to `outbox/`.
+6. After the client disconnects, the host verifies the whole run. Only then does
+   the gate repeat its checks and write `outbox/<id>.json` plus a separate
+   internal record (section 4.3).
+7. The CLI displays the **published file**, not the model's description of it.
 
 The assistant **only recommends**. No tool can pay, email, message or contact
 anyone, so those actions are impossible rather than merely discouraged.
@@ -104,7 +109,10 @@ expense-claim-reviewer/
     audit.py                  # sanitized JSONL audit log
     sdk_evidence.py           # init check and cross-check of a finished run
     sessions.py               # claim-to-session mapping
-    agent.py                  # SDK options; review and chat loops later
+    agent.py                  # SDK options and the review loop; chat later
+    trace.py                  # sanitized live tool trace
+    review_cli.py             # the review command and --check
+    terminal.py               # printing untrusted text
     prompts.py                # short system prompt
   tests/                      # standard-library unittest
   inbox/  outbox/             # runtime data, must be git-ignored
@@ -131,9 +139,30 @@ few lines in `config.py`.
 | `submit` | Prompts for the claim fields, validates, saves, then offers to review. |
 | `import <file.json>` | Loads a claim or list of claims (samples and unseen claims), preserving `id` and `submitted_at`. |
 | `list` | Claim ids with review status. |
-| `review <claim_id>` | Runs the agent and shows the tool trace, decision and draft. |
+| `review <claim_id>` | **Live.** Runs the agent and shows the tool trace, published decision, draft reply and usage. |
+| `review <claim_id> --check` | Offline configuration check. Creates no client and cannot make a request. |
 | `chat <claim_id>` | Follow-up conversation, resumable after restart. |
 | `show <claim_id>` / `trace <claim_id>` | Saved decision / tool-call log. |
+
+`review` validates the claim id, settings, inherited variables, the stored claim,
+the saved decision's consistency, the reference files and the SDK options before
+anything is started. `--check` stops there (it may create the empty
+`sessions/workspace/` and `sessions/claude/` folders). It does not test the key,
+the model id or the CLI.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | A verified decision was published, or `--check` passed. |
+| 1 | Unexpected failure. 2 is wrong usage. |
+| 3 | Configuration missing or unsafe, or reference data unusable. |
+| 4 | Claim invalid, missing or unreadable, or the saved decision is inconsistent. |
+| 5 | The run ended without an accepted decision. |
+| 6 | The run could not be verified. |
+| 7 | Turn or budget limit. |
+| 8 | Wall-clock limit. |
+| 9 | SDK, CLI or API failure. |
+| 10 | Verified, but the decision could not be published. |
+| 130 | Cancelled. |
 
 Intake rules:
 
@@ -254,13 +283,35 @@ Decimal already quantized to cents.
   `PermissionError` a bounded number of times, then fail clearly.
 - Original claim files are never modified after intake. Follow-up corrections
   are appended to `inbox/amendments/<claim_id>.jsonl`.
-- Save writes the internal record first and then replaces the deliverable. The
-  deliverable is authoritative; a hash mismatch with the latest record (for
-  example after a crash) is reported and must be resolved before another save.
-  Earlier revisions remain in `sessions/reviews/`. If the deliverable write fails
-  without a crash, the new record is removed. Records are created exclusively, so
-  two writers cannot both create one revision. A record does not yet hold session
-  id, model, cost or amendments (increments 5 to 7).
+- **Staged publication.** `SaveGate.check` validates a proposal and writes
+  nothing; the result lives only in the `ReviewContext`. `SaveGate.publish`
+  needs a `RunVerification` (from `RunReport.verification`, which refuses unless
+  the run verified and holds a proposal) for the same session. It repeats every
+  check against the files as they are then, requires byte-identical deliverable
+  text and the revision captured at the start, and only then writes. A run that
+  ends any other way leaves `outbox/` and the review records untouched.
+- Publication writes the internal record first and then replaces the deliverable.
+  **Replacing the deliverable is the single commit point.** If the replacement did
+  not happen (an error or Ctrl+C), the new record is removed; if it did, the
+  record is kept. During the write the CLI ignores Ctrl+C.
+- The record holds a `verification` stamp: status, session id, model, result
+  subtype, turns and reported cost. `list` says "reviewed" only if the
+  deliverable matches the latest record's hash **and** that record is stamped;
+  otherwise "unverified decision", "decision inconsistent" or "decision
+  unreadable". `get_saved_decision` refuses an unstamped decision. A later
+  verified review may replace one as the next revision.
+- **Crash limitation.** A process killed (or a machine losing power) between the
+  two writes leaves a record without its deliverable. The earlier deliverable is
+  intact, the claim shows "decision inconsistent" and further reviews are refused.
+  There is no repair command. Manual recovery: check that `outbox/<id>.json`
+  matches `deliverable_sha256` in the previous record (or does not exist, if the
+  leftover is `r1.json`), then delete only the newest `r<N>.json`. Otherwise stop
+  and investigate. Directories are not flushed to disk, and OneDrive
+  synchronization is outside these guarantees. A pending decision is lost if the
+  process dies; the claim must be reviewed again. The stamp is not signed.
+  Earlier revisions remain in `sessions/reviews/`. Records are created
+  exclusively, so two writers cannot both create one revision. A record does not
+  yet hold amendments (increment 7).
 - `data/` is opened read-only. All paths are resolved and must stay inside their
   expected directory.
 - One application process per claim is supported; save checks the expected
@@ -312,6 +363,7 @@ the claim id and the task**, not claim text or policy text.
 | `verbatim_prompts` | `True` | Stops `@path` expansion and slash commands in follow-up text, which could otherwise read a local file. |
 | `hooks` | Section 7 | Guard and audit. |
 | `max_turns` / `max_budget_usd` | From configuration; **final values pending** | Bounded loop. Startup fails if unset or not positive. |
+| `stderr` | A callback that discards | Otherwise CLI diagnostics reach the console unsanitized. **[Confirmed in SDK source]** |
 | `cwd` | Fixed empty `sessions/workspace/` | Stable for resume and contains nothing to read. |
 | `env` | The API key, `CLAUDE_CONFIG_DIR=<project>/sessions/claude` and the switches below | Explicit authentication; app-owned transcripts. |
 | `cli_path` | The CLI bundled with the SDK | No fallback to another Claude Code installation. |
@@ -322,12 +374,14 @@ CLI switches: `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1`,
 `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`,
 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`,
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+`CLAUDE_CODE_MAX_RETRIES=0`, `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`,
 `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `ENABLE_TOOL_SEARCH=false`. The names
 occur in the bundled binary; their effect is **[Verify]** (V13).
 
 Configuration names: `ANTHROPIC_API_KEY`, `REVIEW_MODEL`, `REVIEW_MAX_TURNS` (1 to
-100) and `REVIEW_MAX_BUDGET_USD` (above 0, at most 50), all required, from the
-environment or else `.env`. The two upper bounds are technical, not policy.
+100), `REVIEW_MAX_BUDGET_USD` (above 0, at most 50) and
+`REVIEW_TIMEOUT_SECONDS` (whole seconds, 1 to 3600), all required, from the
+environment or else `.env`. The upper bounds are technical, not policy.
 `REVIEW_CLAIM_BUDGET_USD` waits for the session record (increment 7). The model
 used by the coding assistant to build this project is independent of the runtime
 agent model and implies nothing about its selection.
@@ -337,15 +391,32 @@ variable. Startup therefore **refuses** inherited variables that select another
 credential, provider, endpoint or shell wrapper (`config.CONFLICTING_VARIABLES`),
 and a key that is a Claude login token.
 
-Implemented limits: turns and budget (SDK options), 4 evaluations and 5 rejected
-saves per query, and a 100,000-character bound on one tool input. A wall-clock
-timeout and a cumulative cost ceiling per claim are not implemented (increments 6
-and 7). `sdk_evidence.check_init` compares the `init` message with the
-configuration; the later loop must **abort if anything differs**.
+**The loop** (`agent.run_review`): one `ClaudeSDKClient`, one connection, one
+query, one `ReviewContext`. The model chooses every tool; the host passes each
+message to `RunMonitor.observe`, prints a sanitized trace line and stops at the
+first problem. After disconnecting it calls `verify` once, classifies the ending
+and publishes only a verified, successful run with a proposal. The application
+never retries. The two retry switches ask the CLI not to retry either **[Verify]**
+(V19), so a temporary API error fails the run.
 
-A run succeeds only if `save_decision` succeeded during it. Limits, API errors
-and refusals are reported as "not reviewed"; code never invents a fallback
-decision.
+| Limit | Enforced by | Host's part |
+| --- | --- | --- |
+| Turns | CLI (`max_turns`) | Reports `error_max_turns` as a limit. It does **not** count turns itself. |
+| Budget | CLI estimate (`max_budget_usd`) | Also fails a run whose reported cost exceeds the limit or is unknown. |
+| Evaluations, rejected saves, accepted saves, input size | Host | 4, 5, 1 and 100,000 characters. |
+| Wall clock | Host | An anyio cancel scope over connect, query and messages. |
+
+On a timeout, cancellation or detected problem the host makes the guard deny every
+further call, asks the CLI to interrupt, waits at most 5 seconds for a result (so
+that usage can be reported), then disconnects. Nothing is published, even if a
+success result arrives while winding down. Disconnecting is shielded and can take
+about 20 seconds more with the real transport. Missing usage is shown as "not
+reported", never estimated. A cumulative cost ceiling per claim is not
+implemented (increment 7). `sdk_evidence.check_init` compares the `init` message
+with the configuration; **any difference stops the run**.
+
+A run succeeds only if its decision was published. Limits, API errors and
+refusals are reported as "not reviewed"; code never invents a fallback decision.
 
 Keep the system prompt short. It is passed on the process command line
 **[Confirmed]**, which has a length limit on Windows, and R2 forbids pasting the
@@ -465,18 +536,21 @@ It has no list, write or arbitrary-path capability.
 
 ### 5.8 `save_decision`
 
-- **Responsibility:** The only write path to `outbox/`.
+- **Responsibility:** The model's only way to propose a decision. It writes no
+  file; only the host publishes, after verifying the run (section 4.3).
 - **Input:** `evaluation_id`, the seven fields, and `escalation_reason` only when
   escalating. The amount is a decimal string.
-- **Output:** `{saved: true, revision}`.
+- **Output:** `{accepted: true, status: "pending_verification",
+  proposed_revision}`.
 - **Errors:** `EVALUATION_NOT_LATEST`, `CLAIM_CHANGED`, `DECISION_MISMATCH`
   (expected and received), `REPLY_REJECTED` (rule codes), `SAVE_LIMIT`,
-  `WRITE_FAILED`. The implemented gate also returns codes for invalid or
+  and gate refusals. `WRITE_FAILED` now arises only at publication, which the
+  model never sees. The gate also returns codes for invalid or
   mismatched input, stale evaluations, tripwires, invariants and revision
   conflicts (see `save_gate.py`). `SAVE_LIMIT`, `EVIDENCE_REQUIRED` and the
   read-article check are enforced by the tool before it calls the gate.
 - **Save limit:** after 5 rejected attempts that reach the handler, or after one
-  successful save, further calls return `SAVE_LIMIT`. The expected revision is the
+  accepted proposal, further calls return `SAVE_LIMIT`. The expected revision is the
   one captured when the review started.
 
 ### 5.9 `get_saved_decision`
@@ -485,7 +559,9 @@ It has no list, write or arbitrary-path capability.
 - **Input:** `claim_id`. **Output:** `{revision, decision, evaluation}`: the
   deliverable plus the evaluation from its internal record, without
   `review_warnings`.
-- **Errors:** `NO_DECISION`, `DECISION_CORRUPT`.
+- **Errors:** `NO_DECISION`, `DECISION_CORRUPT`, `DECISION_UNVERIFIED` (no
+  verification stamp) and `DECISION_PENDING` (this run's proposal is not yet
+  published).
 
 ### 5.10 `record_claim_update` (chat mode only)
 
@@ -608,8 +684,8 @@ obtained. Evidence comes from a host-owned **execution ledger** in
   recomputes from disk. `save_decision` repeats this.
 - The orchestrator cross-checks the entry's `tool_use_id` with the matching
   `ToolUseBlock` and non-error `ToolResultBlock` in the message stream before it
-  reports the review as successful. A mismatch marks the saved decision as
-  unverified and the review as failed.
+  reports the review as successful. A mismatch fails the review, and the
+  pending decision is never published.
 - The `init` message must show both MCP servers connected.
 
 **Implemented so far (increment 4): host-level evidence only.** The items above
@@ -640,12 +716,13 @@ tool_use_id, time`:
   The `init` message, one successful `ResultMessage`, a known cost within budget
   and any saved decision are checked too.
 - Any problem fails the run. After the first problem seen by a hook, the guard
-  denies every further call. Verification runs **after** the tools, so a decision
-  may already be in the outbox when a run fails; it must be reported as
-  unverified. Nothing marks that on disk yet.
+  denies every further call. Verification runs **after** the tools, which is why
+  `save_decision` only stages its decision.
 
-The loop that calls `observe` and `verify` (increment 6) and persistence in
-`sessions/<claim_id>.json` (increment 7) are not implemented.
+**Added in increment 6**, tested with a fake CLI only: the loop that calls
+`observe` and `verify`, and publication only after a successful verification
+(section 4.3). Persisting the ledger in `sessions/<claim_id>.json` (increment 7)
+is not implemented.
 
 The model has no tool that writes the ledger, so quoting or guessing a digest is
 insufficient. Missing, malformed or unrecognized hook results fail closed with
@@ -676,7 +753,7 @@ Validation layers, outermost first:
    facts. A hit that the facts contradict must be explained with a quote (so "No
    alcohol" is handled) and becomes a reviewer warning. Tripwires never decide a
    claim. Narrow injection patterns do force the `injection_attempt` flag.
-6. **Save gate.** `save_decision` re-runs the engine from stored facts and fresh
+6. **Save gate.** `save_decision` (and publication, again) re-runs the engine from stored facts and fresh
    files, then requires exact equality of decision, amount, target, escalation
    reason, flags (as a set, without repeats) and policy references (likewise).
    The recorded evaluation only detects staleness; saved values come from the
@@ -712,7 +789,7 @@ Audit hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) append JSONL to
 `logs/audit/<claim_id>.jsonl` with time, session, claim, tool-use id, tool,
 sanitized input, event, error code and duration. Events: `attempted`, `denied`,
 `succeeded`, `failed`, `evidence_accepted`, `evidence_rejected`, `inconsistent`,
-`run_verified`, `run_unverified`. Sanitizing is by allow-list: only ids, digests
+`run_verified`, `run_unverified`, `halted`, `published`, `publish_failed`. Sanitizing is by allow-list: only ids, digests
 and closed values are written; claim text, facts, queries, replies, amounts, tool
 results and error messages are not. If the log cannot be written, the call is
 blocked or its result is not accepted as evidence. The log is never evidence.
@@ -1025,12 +1102,22 @@ Hand-derived expected outcomes (amounts checked with Decimal; not reference answ
 | V17 | MCP results arrive in `PostToolUse` and in `ToolResultBlock` in a recognised shape, with the server's exact text. | Add only the observed shape to `parse_tool_result`; never accept altered text. |
 | V18 | The CLI needs no file in the working directory (a second review requires it to be empty). | Use a fresh directory per review. |
 
+Added by increment 6, also needing a live run:
+
+| # | Assumption | If false |
+| --- | --- | --- |
+| V19 | The CLI honours `CLAUDE_CODE_MAX_RETRIES=0` and the non-streaming fallback switch (names found, and the first read statically, in the bundled binary). | Document the CLI's own retries; the application still adds none. |
+| V20 | Limits end with `error_max_turns` or `error_max_budget_usd`, and an interrupt is answered, ideally with a result that reports usage. | The run still fails closed, possibly with a less precise reason or no usage. |
+| V21 | A successful run reports a cost, one result message and no `terminal_reason` of an abort. | Runs fail closed until the expectation is corrected from observation. |
+
 ## 13. Design decisions
 
 | Decision | Reason | Cost |
 | --- | --- | --- |
 | Model extracts facts; code decides | Cent accuracy, fixed precedence, audit | Less model discretion |
 | Re-run the engine at save | A model cannot save an altered result | Some duplicate work |
+| Stage in memory, publish after verification | A failed run writes no decision; no pending file to be mistaken for one | A crash loses the proposal; the run must be repeated |
+| One commit point plus a verification stamp | Interrupted writes are never reported as reviewed | A hard crash between writes needs manual recovery |
 | Free lookup order, gated by state | Real agent loop with guaranteed evidence | Extra turns when evidence is missing |
 | Digest plus host execution ledger | Digest detects changes; ledger records real external tool use | Depends on hook behaviour (V11) |
 | Seven-key deliverable, separate internal record | Clean output contract | One disclosed companion key for escalations |
@@ -1053,8 +1140,11 @@ Each increment ends with passing tests.
 5. Hooks, execution ledger, configuration and SDK options. (R2, R5) Implemented
    offline. The first live run planned here was not performed and moves to
    increment 6.
-6. Review command, visible trace, limits and failure handling; first live run,
-   resolving V1 to V3, V6, V7, V11 and V13 to V18. (R2, R5)
+6. Review command, visible trace, limits, failure handling and verified
+   publication. Implemented and validated offline. **The first live run planned
+   here was excluded by the request and has not happened**; it must still resolve
+   V1 to V3, V6, V7, V11 and V13 to V21. R2 and R5 are not demonstrated until
+   then. (R2, R5)
 7. Sessions, chat, amendments and restart tests; V4, V5, V8, V9, V12. (R3)
 8. Model and budget selection (V10); live sample/unseen/hostile runs; sanitized
    `results/` and `evidence/`; README and reflection.

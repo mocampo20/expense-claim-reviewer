@@ -41,7 +41,7 @@ class SeparateProcessTests(RuntimeTestCase):
     def test_help(self):
         result = self.run_process("--help")
         self.assertEqual(result.returncode, 0)
-        for command in ("submit", "import", "list"):
+        for command in ("submit", "import", "list", "review"):
             self.assertIn(command, result.stdout)
 
     def test_usage_errors(self):

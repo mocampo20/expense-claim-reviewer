@@ -38,6 +38,7 @@ def settings(**changes):
         "model": MODEL,
         "max_turns": 20,
         "max_budget_usd": Decimal("1.00"),
+        "timeout_seconds": 60,
     }
     values.update(changes)
     return ReviewSettings(**values)

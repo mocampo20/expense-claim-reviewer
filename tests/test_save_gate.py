@@ -12,7 +12,7 @@ from expense_reviewer.config import Paths
 from expense_reviewer.models import Deliverable
 from expense_reviewer.save_gate import GateError, SaveGate
 from expense_reviewer.storage import ClaimStore, read_json
-from tests.gate_helpers import GateTestCase, proposal_for
+from tests.gate_helpers import VERIFIED, GateTestCase, proposal_for
 from tests.sample_facts import SAMPLE_FACTS
 from tests.test_application import data_hashes
 
@@ -187,7 +187,7 @@ class MismatchTests(GateTestCase):
             case = self.sample("CLM-3001")
             self.gate.save(
                 case.claim.id, case.facts, case.evaluation, "approve",
-                expected_revision=0,
+                verification=VERIFIED, expected_revision=0,
             )
         self.assertEqual(caught.exception.code, "INVALID_PROPOSAL")
 
@@ -550,7 +550,8 @@ class PathSafetyTests(GateTestCase):
             with self.subTest(claim_id=claim_id), self.assertRaises(GateError) as caught:
                 self.gate.save(
                     claim_id, case.facts, case.evaluation,
-                    {**case.proposal, "claim_id": claim_id}, expected_revision=0,
+                    {**case.proposal, "claim_id": claim_id},
+                    verification=VERIFIED, expected_revision=0,
                 )
             self.assertEqual(caught.exception.code, "INVALID_CLAIM_ID")
         self.assertEqual(self.runtime_files(), {})
@@ -584,7 +585,8 @@ class PathSafetyTests(GateTestCase):
                 self.link_directory(self.runtime / name, elsewhere)
                 with self.assertRaises(GateError) as caught:
                     self.save(case)
-                self.assertEqual(caught.exception.code, "WRITE_FAILED")
+                # Refused when the existing decision is looked up, before writing.
+                self.assertEqual(caught.exception.code, "DECISION_UNREADABLE")
                 self.assertEqual(list(elsewhere.iterdir()), [])
                 self.doCleanups()
                 self.setUp()

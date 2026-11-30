@@ -189,9 +189,12 @@ class RunThroughTheSdkTests(ProtocolCase):
 
         report = self.monitor.verify()
         self.assertEqual(report.problems, ())
-        self.assertTrue(report.reviewed)
+        self.assertTrue(report.publishable)
         self.assertIs(cli.prompts[0]["client_composed"], True)  # verbatim prompts
         self.assertEqual(received[0].subtype, "init")
+        # Verified, and still nothing in the outbox until the host publishes.
+        self.assertFalse(self.paths.outbox.exists())
+        self.context.publish(report.verification(MODEL))
         deliverable = json.loads(
             (self.paths.outbox / f"{self.claim_id}.json").read_text("utf-8")
         )

@@ -60,6 +60,7 @@ def environment(**changes):
         "REVIEW_MODEL": MODEL,
         "REVIEW_MAX_TURNS": "20",
         "REVIEW_MAX_BUDGET_USD": "1.50",
+        "REVIEW_TIMEOUT_SECONDS": "300",
     }
     values.update(changes)
     return values
@@ -106,6 +107,18 @@ class SettingsTests(RuntimeTestCase):
                 with self.assertRaises(ConfigError):
                     settings(**changes)
 
+    def test_the_timeout_must_be_a_positive_whole_number_of_seconds(self):
+        for value in ("0", "-1", "1.5", "inf", "nan", "1e3", "3601", "99999", " 5", "5s"):
+            self.assert_refused("REVIEW_TIMEOUT_SECONDS", value)
+        for value in (0, -1, 3601, True, 1.5, None):
+            with self.subTest(value=value), self.assertRaises(ConfigError):
+                settings(timeout_seconds=value)
+        for value in ("1", "3600"):
+            loaded = load_settings(
+                environment(REVIEW_TIMEOUT_SECONDS=value), env_file=None
+            )
+            self.assertEqual(loaded.timeout_seconds, int(value))
+
     def test_the_limits_themselves_are_allowed(self):
         edge = load_settings(
             environment(REVIEW_MAX_TURNS="100", REVIEW_MAX_BUDGET_USD="50"),
@@ -148,6 +161,7 @@ class SettingsTests(RuntimeTestCase):
             "REVIEW_MODEL=claude-from-file-1\n"
             "REVIEW_MAX_TURNS = 5\n"
             "REVIEW_MAX_BUDGET_USD='0.25'\n"
+            "REVIEW_TIMEOUT_SECONDS=90\n"
             "ANTHROPIC_BASE_URL=https://example.invalid\n",
         )
         before = dict(os.environ)

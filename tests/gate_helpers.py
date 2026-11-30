@@ -1,14 +1,25 @@
 """Save-gate test support: sample replies, proposals and a temporary runtime."""
 
+import dataclasses
+
 from expense_reviewer.config import Paths
 from expense_reviewer.engine import evaluate, parse_facts
 from expense_reviewer.models import Claim
 from expense_reviewer.money import format_amount
 from expense_reviewer.records import load_records
-from expense_reviewer.save_gate import GateError, SaveGate
+from expense_reviewer.save_gate import GateError, RunVerification, SaveGate
 from expense_reviewer.storage import ClaimStore, read_json
 from tests.helpers import SAMPLE_FILE, RuntimeTestCase
 from tests.sample_facts import SAMPLE_FACTS
+
+# Stands in for the verification of a finished run, which these tests do not make.
+VERIFIED = RunVerification(
+    session_id="00000000-0000-4000-8000-000000000001",
+    model="claude-test-model-1",
+    result_subtype="success",
+    num_turns=1,
+    total_cost_usd=0.0,
+)
 
 # The facts must also account for claim wording that their item kinds do not.
 TRIPWIRE_NOTES = {
@@ -86,6 +97,11 @@ SAMPLE_REPLIES = {
 }
 
 
+def verified_for(context):
+    """``VERIFIED`` for the session of this review context."""
+    return dataclasses.replace(VERIFIED, session_id=context.session_id)
+
+
 def proposal_for(claim_id, evaluation, reply):
     """The proposal a well-behaved model would send for this evaluation."""
     proposal = {
@@ -148,6 +164,7 @@ class GateTestCase(RuntimeTestCase):
             case.facts,
             case.evaluation,
             {**case.proposal, **changes},
+            verification=VERIFIED,
             expected_revision=expected_revision,
         )
 

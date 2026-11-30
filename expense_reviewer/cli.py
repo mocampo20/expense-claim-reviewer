@@ -1,4 +1,7 @@
-"""Command-line interface: submit, import and list. No model is called."""
+"""Command-line interface: submit, import, list and review.
+
+Only ``review`` without ``--check`` calls a model (see ``review_cli.py``).
+"""
 
 import argparse
 import sys
@@ -30,6 +33,7 @@ from .storage import (
     load_reference_keys,
     read_json,
 )
+from .terminal import safe_text as _safe_text
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -39,14 +43,6 @@ _ID_ATTEMPTS = 5
 
 
 # --- Output -------------------------------------------------------------------
-
-
-def _safe_text(text: str, width: int | None = None) -> str:
-    """Make untrusted text safe to print: no control or direction characters."""
-    cleaned = "".join(ch if ch.isprintable() else "?" for ch in text)
-    if width is not None and len(cleaned) > width:
-        cleaned = cleaned[: width - 3] + "..."
-    return cleaned
 
 
 def _print_error(message: str) -> None:
@@ -260,7 +256,7 @@ def cmd_list(paths: Paths) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m expense_reviewer",
-        description="Save expense claims for review.",
+        description="Save expense claims and review them.",
     )
     parser.add_argument(
         "--runtime-dir",
@@ -274,6 +270,16 @@ def _build_parser() -> argparse.ArgumentParser:
     importer = commands.add_parser("import", help="import a claim or a list of claims")
     importer.add_argument("file", type=Path, metavar="FILE", help="JSON file to import")
     commands.add_parser("list", help="show saved claims and their review status")
+    reviewer = commands.add_parser(
+        "review",
+        help="run the agent on one claim (live: sends data to the API, can cost money)",
+    )
+    reviewer.add_argument("claim_id", metavar="CLAIM_ID")
+    reviewer.add_argument(
+        "--check",
+        action="store_true",
+        help="offline configuration check only; makes no model request",
+    )
     return parser
 
 
@@ -290,6 +296,11 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_submit(paths)
         if args.command == "import":
             return cmd_import(paths, args.file)
+        if args.command == "review":
+            # Imported here so that intake never loads the SDK.
+            from .review_cli import review
+
+            return review(paths, args.claim_id, check=args.check)
         return cmd_list(paths)
     except StorageError as error:
         _print_error(str(error))

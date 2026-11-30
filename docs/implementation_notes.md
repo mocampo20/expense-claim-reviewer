@@ -564,3 +564,138 @@ at a time and the matching test module failed for every one.
 .\.venv\Scripts\python.exe -m unittest tests.test_agent_config tests.test_hooks -v
 .\.venv\Scripts\python.exe -m unittest tests.test_sdk_evidence tests.test_sdk_protocol -v
 ```
+
+## Increment 6: agent loop, review command and verified publication (R2, R5)
+
+**Offline only.** The bundled CLI was never started (its binary was only searched
+for strings), no model was called, no real key was used and nothing was installed.
+No test result here shows that a live review works.
+
+| Module | Change |
+| --- | --- |
+| `agent.py` | `run_review`, `check_configuration`, outcomes, usage, cancellation. Two retry switches and a discarding `stderr` callback in the options. |
+| `trace.py` (new) | Sanitized live tool trace. |
+| `review_cli.py` (new) | `review CLAIM_ID [--check]`, exit codes, Ctrl+C. |
+| `terminal.py` (new) | `safe_text`, moved from `cli.py`. |
+| `cli.py` | The `review` command; the SDK is imported only when it is used. |
+| `save_gate.py` | `check` (writes nothing) and `publish` (needs a `RunVerification`). `save` now requires a verification too. |
+| `review_context.py` | Holds the pending decision; `publish` is bound to the session and works once; one run per context. |
+| `review_server.py` | `save_decision` stages only; `get_saved_decision` refuses pending and unverified decisions. |
+| `storage.py` | `list` needs a matching, stamped record; a failure after the commit keeps the record. |
+| `sdk_evidence.py` | `RunReport.publishable` and `verification()`; exposes the result message and API error categories; aborted or deferred results fail. |
+| `hooks.py`, `audit.py` | `halt`; events `halted`, `published`, `publish_failed`. |
+| `config.py`, `.env.example` | Required `REVIEW_TIMEOUT_SECONDS`. |
+| `prompts.py` | Fuller system prompt (preconditions, not a fixed order) and the one user prompt. |
+| `requirements.txt` | Pins `anyio` 4.16.0, already installed with the SDK and now imported directly. |
+
+The persistence design and its crash limits are in `architecture.md` section 4.3;
+the loop and limits in section 4.5.
+
+SDK interfaces used, read in the installed 0.2.189 source:
+`ClaudeSDKClient` (`connect`, `query`, `receive_response`, `interrupt`,
+`disconnect`, custom `transport`), `ClaudeAgentOptions.stderr`, `Transport`,
+`ResultMessage` (`subtype`, `is_error`, `terminal_reason`, `api_error_status`,
+`total_cost_usd`, `usage`, `num_turns`, durations, `deferred_tool_use`),
+`AssistantMessage.error`, `ProcessError` and `ResultError`. Why an anyio cancel
+scope: the SDK's shielded cleanup is documented as unprotected against
+`asyncio.wait_for` and bare task cancellation.
+
+### Changes to earlier behaviour and tests
+
+- A successful `save_decision` returns `accepted`, not `saved`, and writes nothing.
+- `ReviewContext.saved`/`mark_saved` are now `pending`/`published`/`stage`/
+  `publish`; `RunReport.saved`/`reviewed` are now `proposed`/`publishable`.
+- A decision file without a matching stamped record is no longer listed as
+  reviewed (it was, if it only looked like a decision).
+- A redirected outbox or sessions folder is now refused when the existing decision
+  is looked up (`DECISION_UNREADABLE`, previously `WRITE_FAILED`).
+- Existing tests were updated for these changes. The tool-level write-failure
+  test became a publication-level one. No gate rule, limit, evidence precondition
+  or policy rule was relaxed.
+
+### Offline validation
+
+PowerShell, from the project root. The key below is a placeholder that
+authenticates nothing; `--check` cannot make a request.
+
+```powershell
+$env:ANTHROPIC_API_KEY = "placeholder-not-a-real-key"
+$env:REVIEW_MODEL = "claude-placeholder-model"
+$env:REVIEW_MAX_TURNS = "20"
+$env:REVIEW_MAX_BUDGET_USD = "1.00"
+$env:REVIEW_TIMEOUT_SECONDS = "300"
+.\.venv\Scripts\python.exe -m expense_reviewer review CLM-3001 --check
+Remove-Item Env:ANTHROPIC_API_KEY, Env:REVIEW_MODEL, Env:REVIEW_MAX_TURNS, Env:REVIEW_MAX_BUDGET_USD, Env:REVIEW_TIMEOUT_SECONDS
+
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest tests.test_agent_loop tests.test_publication tests.test_review_cli -v
+```
+
+**Never run `review` without `--check` with a placeholder key**: it starts the CLI
+and attempts a request.
+
+### First live review (proposed, not executed)
+
+Prerequisites: a real API key and a chosen model in `.env`, and agreement to the
+cost. Run it from a plain PowerShell window, not from a Claude Code terminal,
+whose `CLAUDE_*` variables the CLI would inherit. Use a separate runtime folder:
+
+```powershell
+.\.venv\Scripts\python.exe -m expense_reviewer --runtime-dir "$env:TEMP\expense-live" import data\claims.json
+.\.venv\Scripts\python.exe -m expense_reviewer --runtime-dir "$env:TEMP\expense-live" review CLM-3001 --check
+.\.venv\Scripts\python.exe -m expense_reviewer --runtime-dir "$env:TEMP\expense-live" review CLM-3001
+```
+
+Suggested trial limits: 20 turns, USD 0.50, 300 seconds; these are guesses, not
+measurements. The matching is strict, so a first run may well end unverified. It
+still costs money. Read the codes and the audit log, change only an expectation
+shown to be wrong, and never drop a check. CLI stderr is discarded, so a startup
+failure shows only its error type and exit code.
+
+### Limitations
+
+- **Everything about the CLI and model is unverified** (V1 to V3, V6, V7, V11,
+  V13 to V21), including whether retries are really off.
+- The host does not count turns itself. The budget is the CLI's estimate and can
+  be overshot by the request in progress. Failed, cancelled and timed-out runs
+  may still be billed, possibly without reported usage.
+- No cumulative cost limit and no lock per claim: two simultaneous reviews of one
+  claim can both be billed; only one can publish.
+- The time limit cannot interrupt a synchronous tool handler or a locked-file
+  wait. Winding down and disconnecting add up to about 25 seconds.
+- If cancellation lands while the SDK is still spawning the CLI, its `connect` may
+  not close that process; the SDK's exit handler is then the only cleanup (read in
+  the source, not reproduced).
+- On Windows, Ctrl+C also reaches the CLI child processes. A second Ctrl+C forces
+  an exit and may leave a process behind. Real console Ctrl+C was not tested;
+  tests raise the signal in-process.
+- Hard-crash recovery is manual (section 4.3). One test kills a real process
+  between the writes; power loss was not tested.
+- The verification stamp and records are protection against failed runs, not
+  against someone who edits local files. `RunVerification` is trusted host code.
+- Verification shows that three accounts agree, not that the model read or
+  understood anything.
+- The CLI still inherits unrelated environment variables.
+- The tests use private SDK code (command builder, MCP bridge, transport class);
+  an SDK upgrade may break them.
+- Open backlog, **unchanged**: fact classification, meal cap duplication,
+  injection detection and reply validation. Interrupted persistence is narrowed to
+  the hard-crash case above. A person must still read every claim and reply.
+
+### Test results
+
+Run on 2026-11-30, Windows 11, Python 3.10.11:
+`python -m unittest discover -s tests -v` ran 557 tests (462 earlier, 95
+more): 556 passed, 0 failed, 1 skipped (the symbolic-link test).
+
+| File | Kind |
+| --- | --- |
+| `test_agent_loop.py` | **Real loop and SDK protocol code with a scripted fake CLI**; one run uses the real stdio inbox server. |
+| `test_review_cli.py` | The command with `--check`, or with the fake CLI. The tests make starting the real CLI fail. |
+| `test_publication.py` | Staging, publication and interrupted writes, including a killed process. No SDK client. |
+| Earlier SDK tests | Synthetic events, or the real protocol code with a fake CLI. |
+
+None is a live test. In a scratch copy, 20 safeguards were disabled one at a time,
+each against a focused subset: 19 were caught at once. The last cancellation check
+before publication survived; a test was added for it, and the same mutation was
+then caught.

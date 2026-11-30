@@ -259,20 +259,27 @@ class ClaimStore:
         return claims, problems
 
     def review_status(self, claim_id: str) -> str:
-        """Describe the review state from the saved decision file, if any."""
+        """Describe the review state of a claim.
+
+        "reviewed" needs all of: a published decision, a latest review record with
+        the same hash, and a verification stamp in that record.
+        """
         try:
-            validate_claim_id(claim_id)
-            path = _resolve_inside(self._paths.outbox, f"{claim_id}.json")
-            decision = read_json(path)
-        except MissingFile:
-            return "not reviewed"
-        except (StorageError, ValueError):
+            current = DecisionStore(self._paths).load_current(claim_id)
+        except InconsistentDecision:
+            return "decision inconsistent"
+        except (StorageError, OSError, ValueError):
             return "decision unreadable"
+        if current is None:
+            return "not reviewed"
+        _, decision, record = current
         if not isinstance(decision, dict) or decision.get("claim_id") != claim_id:
             return "decision unreadable"
         outcome = decision.get("decision")
         if not isinstance(outcome, str) or outcome not in _DECISIONS:
             return "decision unreadable"
+        if not is_verified_record(record, claim_id):
+            return "unverified decision"
         return f"reviewed: {outcome}"
 
 
@@ -283,6 +290,30 @@ _RECORD_NAME = re.compile(r"r([1-9][0-9]{0,5})\.json")
 
 def _sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def is_verified_record(record: object, claim_id: str) -> bool:
+    """Whether a review record says its run was verified before publication.
+
+    The stamp is written by the save gate. It is not signed: it protects against
+    unfinished and failed runs, not against someone who edits local files.
+    """
+    if not isinstance(record, dict) or record.get("claim_id") != claim_id:
+        return False
+    stamp = record.get("verification")
+    return (
+        isinstance(stamp, dict)
+        and stamp.get("status") == "verified"
+        and isinstance(stamp.get("session_id"), str)
+        and bool(stamp["session_id"])
+    )
+
+
+def _holds(path: Path, content: bytes) -> bool:
+    try:
+        return _retry_if_locked(path.read_bytes) == content
+    except OSError:
+        return False
 
 
 class DecisionStore:
@@ -366,9 +397,11 @@ class DecisionStore:
     ) -> int:
         """Save the next revision: first its record, then the deliverable.
 
-        Creating the record is exclusive, so of two writers expecting the same
-        revision only one succeeds. If the deliverable cannot be written, the new
-        record is removed and the previous decision stays as it was.
+        Replacing the deliverable is the single commit point. Creating the record
+        is exclusive, so of two writers expecting the same revision only one
+        succeeds. If the deliverable was not replaced, the new record is removed
+        and the previous decision stays as it was. If the process dies between the
+        two writes, the mismatch is reported and blocks further saves.
         """
         changed = f"{claim_id}: the saved decision has changed"
         if self.current_revision(claim_id) != expected_revision:
@@ -392,9 +425,19 @@ class DecisionStore:
             raise RevisionConflict(changed) from None
         except OSError as error:
             raise StorageError(f"{failed} ({error.strerror})") from None
+        new = deliverable_text.encode("utf-8")
+        # With identical text the outbox cannot show whether the replace happened;
+        # removing the record is right either way, as the earlier one still matches.
+        unchanged = _holds(deliverable, new)
         try:
             replace_file_atomically(deliverable, deliverable_text)
         except BaseException as error:
+            if not unchanged and _holds(deliverable, new):
+                # Failed after the commit: removing the record would leave the
+                # new decision without one.
+                if isinstance(error, OSError):
+                    return revision
+                raise
             try:
                 _retry_if_locked(record_path.unlink)
             except OSError:

@@ -17,6 +17,7 @@ from expense_reviewer.models import Claim
 from expense_reviewer.review_context import INBOX_READ_TOOL, ReviewContext
 from expense_reviewer.review_server import build_review_server
 from expense_reviewer.storage import ClaimStore
+from tests.gate_helpers import verified_for
 from tests.gate_helpers import GateTestCase, proposal_for
 from tests.helpers import RuntimeTestCase, claim_data
 from tests.mcp_helpers import inbox_session, payload_of, without_api_keys
@@ -323,6 +324,9 @@ class BothServersTests(GateTestCase, unittest.IsolatedAsyncioTestCase):
             failed, data = await call("save_decision", proposal)
             self.assertFalse(failed, data)
 
+        # Accepted, but nothing is written until the host publishes it.
+        self.assertFalse(self.paths.outbox.exists())
+        context.publish(verified_for(context))
         saved = json.loads(
             (self.paths.outbox / "CLM-3002.json").read_text(encoding="utf-8")
         )

@@ -6,8 +6,8 @@ from unittest import mock
 
 from expense_reviewer import cli
 from expense_reviewer.config import Paths
-from expense_reviewer.storage import StorageError, read_json
-from tests.helpers import SAMPLE_FILE, RuntimeTestCase, claim_data
+from expense_reviewer.storage import DecisionStore, StorageError, read_json
+from tests.helpers import SAMPLE_FILE, VERIFIED_RECORD, RuntimeTestCase, claim_data
 
 ANSWERS = ["Asha Verma", "2026-02-26", "meals", "Corner Cafe", "12.5", "usd", "y", "",
            "Team lunch."]
@@ -267,8 +267,9 @@ class ListTests(RuntimeTestCase):
     def test_shows_status(self):
         self.run_cli("import", self.write(
             "in.json", to_json(claim_data(), claim_data(id="CLM-TEST-0002"))))
-        self.write("runtime/outbox/CLM-TEST-0002.json",
-                   '{"claim_id": "CLM-TEST-0002", "decision": "reject"}')
+        DecisionStore(self.paths).write(
+            "CLM-TEST-0002", '{"claim_id": "CLM-TEST-0002", "decision": "reject"}',
+            VERIFIED_RECORD, 0)
         code, out, _ = self.run_cli("list")
         lines = out.splitlines()
         self.assertEqual((code, len(lines)), (0, 3))

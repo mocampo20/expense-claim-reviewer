@@ -33,7 +33,13 @@ from .inbox_server import (
 )
 from .models import Claim, Evaluation, validate_claim_id
 from .policy_index import ARTICLE_IDS
-from .save_gate import SaveGate, SavedDecision
+from .save_gate import (
+    GateError,
+    RunVerification,
+    SaveGate,
+    SavedDecision,
+    ValidatedDecision,
+)
 from .tool_errors import ToolFailure
 
 REVIEW_SERVER_NAME = "review"
@@ -184,7 +190,9 @@ class ReviewContext:
         self._ledger = ExecutionLedger(session_id, claim_id, clock)
         self._evaluations: list[RecordedEvaluation] = []
         self._rejected_saves = 0
-        self._saved: SavedDecision | None = None
+        self._run_started = False
+        self._pending: ValidatedDecision | None = None
+        self._published: SavedDecision | None = None
         self.gate = SaveGate(paths, clock)
 
     @classmethod
@@ -212,6 +220,12 @@ class ReviewContext:
             revision,
             clock,
         )
+
+    def start_run(self) -> None:
+        """Host only: one context serves one agent run, with its own limits."""
+        if self._run_started or self._ledger.entries or self._pending is not None:
+            raise ValueError("this review context has already been used")
+        self._run_started = True
 
     # --- Fixed at the start ---------------------------------------------------
 
@@ -342,18 +356,35 @@ class ReviewContext:
         return self._rejected_saves
 
     @property
-    def saved(self) -> SavedDecision | None:
-        return self._saved
+    def pending(self) -> ValidatedDecision | None:
+        """The accepted proposal. It is not on disk and is not a review yet."""
+        return self._pending
+
+    @property
+    def published(self) -> SavedDecision | None:
+        return self._published
 
     def count_rejected_save(self) -> None:
         self._rejected_saves += 1
 
-    def mark_saved(self, saved: SavedDecision) -> None:
-        self._saved = saved
+    def stage(self, pending: ValidatedDecision) -> None:
+        """Host only: hold an accepted proposal until the run is verified."""
+        self._pending = pending
+
+    def publish(self, verification: RunVerification) -> SavedDecision:
+        """Host only: write the pending decision of this verified run, once."""
+        if (
+            self._pending is None
+            or self._published is not None
+            or getattr(verification, "session_id", None) != self._session_id
+        ):
+            raise GateError("NOT_VERIFIED", ["this review has nothing it may publish"])
+        self._published = self.gate.publish(self._pending, verification)
+        return self._published
 
     def require_save_allowed(self) -> None:
-        if self._saved is not None:
-            message = "a decision has already been saved in this review"
+        if self._pending is not None:
+            message = "a decision has already been accepted in this review"
         elif self._rejected_saves >= MAX_REJECTED_SAVES:
             message = f"{MAX_REJECTED_SAVES} save attempts were rejected"
         else:

@@ -921,3 +921,135 @@ Report:
 
 Stop after completing Increment 5.
 ````
+
+## Prompt #009
+
+````text
+# Prompt #009 — Agent Loop and Review CLI
+
+Continue the Expense Claim Reviewer project, focusing exclusively on Increment 6 of the established architecture.
+
+## 1. Review existing implementation
+
+Inspect the architecture, implementation notes, development prompts, agent configuration, hooks, audit, SDK evidence verification, MCP servers, ReviewContext, Save Gate and existing tests.
+
+Work exclusively within the current project directory.
+
+Reuse existing components and inspect the actual installed SDK interfaces.
+
+## 2. Implement the genuine Agent Loop
+
+Use the Claude Agent SDK to implement review orchestration.
+
+- Create a trusted ReviewContext for the authorized claim.
+- Reuse build_options, ReviewHooks and RunMonitor.
+- Register both MCP servers.
+- Allow genuine model-driven tool selection, not a hardcoded tool sequence.
+- Provide clear system instructions according to the architecture.
+- Process SDK messages, tool calls, results and errors.
+- Display a readable, sanitized tool execution trace.
+- Enforce configured turn, budget and tool limits.
+- Add a configurable, validated wall-clock timeout.
+- Handle cancellation, interruption and unsuccessful completion gracefully.
+- Do not automatically retry live requests.
+- Report actual usage and cost metadata when available.
+- Never fabricate a successful review or usage information.
+
+## 3. Critical persistence correction
+
+Address the known Increment 5 issue where an unverified execution can leave a published decision in outbox.
+
+Implement a safe staging and finalization mechanism, or an equivalent design with demonstrated guarantees.
+
+- The Save Gate must validate proposed decisions.
+- Pending decisions must not appear as completed reviews.
+- Publish the final decision only after the complete run is successfully verified.
+- Preserve previously valid decisions if a new execution fails.
+- Preserve revision checks and financial invariants.
+- Handle interruption and partial persistence safely.
+- Ensure list does not report an unverified decision as reviewed.
+
+Do not weaken verification requirements to make the integration work.
+
+Document the chosen persistence design and any remaining crash-recovery limitations.
+
+## 4. Implement the review CLI
+
+Support:
+
+python -m expense_reviewer review CLAIM_ID
+
+Validate the claim and configuration before starting the SDK.
+
+Display tool activity, the actual verified financial decision, employee reply and available execution metadata.
+
+Return meaningful exit codes for failures.
+
+Preserve submit, import and list.
+
+Provide an offline configuration validation or dry-run mechanism that cannot initiate a model request.
+
+Clearly distinguish offline validation from a genuine live review.
+
+## 5. Automated testing
+
+Add focused unit and integration tests for:
+
+- Agent orchestration and SDK message processing.
+- Genuine SDK protocol integration using a fake CLI where appropriate.
+- Successful and unsuccessful reviews.
+- Missing, inconsistent or unauthorized evidence.
+- Failed verification after a valid save proposal.
+- Safe publication of verified decisions.
+- Preservation of previous decisions after failed reviews.
+- Interrupted persistence.
+- Timeout and cancellation.
+- Turn and budget handling.
+- Review CLI output and exit codes.
+- Missing configuration.
+- Existing functionality and reference data preservation.
+
+Run the full regression suite:
+
+python -m unittest discover -s tests -v
+
+Perform targeted mutation testing with a strict maximum of 20 mutations.
+
+Twenty is a maximum, not a required target. Prioritize critical safeguards, avoid redundant mutations and use focused test subsets in isolated scratch copies.
+
+## 6. Scope and cost restrictions
+
+- Do not implement persistent follow-up sessions, amendments or Streamlit yet.
+- Preserve the documented technical and security backlog.
+- Do not modify original reference data.
+- Do not weaken existing safeguards.
+- Do not install dependencies without justification.
+- Do not execute live model requests or billable API calls.
+- Do not use Claude Code authentication for application tests.
+- Do not purchase credits or configure real credentials.
+- Do not commit or push.
+
+Mocked or offline tests must not be described as proof of successful live model integration.
+
+## 7. Completion report
+
+Update architecture and implementation notes where necessary. Append this prompt to docs/development_prompts.md.
+
+Report:
+
+1. Files created and modified.
+2. Agent Loop implementation.
+3. SDK interfaces used.
+4. Review CLI behavior.
+5. Persistence correction and verification guarantees.
+6. Timeout, cancellation and budget handling.
+7. Required environment variables.
+8. Exact offline validation commands.
+9. Proposed first live review command, without executing it.
+10. Test and mutation results.
+11. Remaining security risks and SDK assumptions.
+12. Confirmation that reference data is unchanged.
+13. Confirmation that no live model requests or billable API calls were made.
+
+Stop after completing offline implementation and validation.
+````

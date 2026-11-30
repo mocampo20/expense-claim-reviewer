@@ -65,7 +65,12 @@ from .review_context import (
     text_digest,
 )
 from .save_gate import GateError
-from .storage import DecisionStore, InconsistentDecision, StorageError
+from .storage import (
+    DecisionStore,
+    InconsistentDecision,
+    StorageError,
+    is_verified_record,
+)
 from .tool_errors import ToolFailure, internal_error, invalid_arguments
 
 SERVER_VERSION = "1.0.0"
@@ -396,7 +401,7 @@ def _save_decision(context: ReviewContext, args: dict[str, Any]) -> _Outcome:
             "Read every article in policy_refs, then call save_decision again.",
         )
     try:
-        saved = context.gate.save(
+        pending = context.gate.check(
             context.claim_id,
             recorded.facts,
             recorded.evaluation,
@@ -406,9 +411,14 @@ def _save_decision(context: ReviewContext, args: dict[str, Any]) -> _Outcome:
         )
     except GateError as error:
         raise _gate_failure(error) from None
-    context.mark_saved(saved)
+    # Nothing is written: the host publishes it only if the whole run verifies.
+    context.stage(pending)
     return _Outcome(
-        {"saved": True, "revision": saved.revision},
+        {
+            "accepted": True,
+            "status": "pending_verification",
+            "proposed_revision": pending.revision,
+        },
         result_digest=recorded.evaluation.evaluation_id,
         claim_digest=digest,
     )
@@ -417,6 +427,12 @@ def _save_decision(context: ReviewContext, args: dict[str, Any]) -> _Outcome:
 def _get_saved_decision(context: ReviewContext, args: dict[str, Any]) -> _Outcome:
     context.require_bound(args["claim_id"])
     claim = context.load_claim()
+    if context.pending is not None and context.published is None:
+        raise ToolFailure(
+            "DECISION_PENDING",
+            "your decision was accepted and is waiting for the run to be verified",
+            "Do not call save_decision again.",
+        )
     corrupt = ToolFailure(
         "DECISION_CORRUPT",
         "the saved decision cannot be trusted or read",
@@ -433,6 +449,12 @@ def _get_saved_decision(context: ReviewContext, args: dict[str, Any]) -> _Outcom
             "Review the claim and call save_decision.",
         )
     revision, deliverable, record = current
+    if not is_verified_record(record, claim.id):
+        raise ToolFailure(
+            "DECISION_UNVERIFIED",
+            "the saved decision does not come from a verified run",
+            "Do not quote it. A person must inspect it.",
+        )
     try:
         if deliverable["claim_id"] != claim.id:
             raise corrupt
@@ -682,18 +704,19 @@ _SPECS = (
     ),
     _Spec(
         SAVE_TOOL,
-        "Save the recommended decision and draft reply for finance to review. It "
-        "does not pay or send anything. Copy decision, amount, flags, policy_refs, "
-        "escalate_to and escalation_reason exactly from the latest evaluation; "
-        "anything else is refused. One saved decision per review; at most "
-        f"{MAX_REJECTED_SAVES} rejected attempts.",
+        "Submit the recommended decision and draft reply for finance to review. "
+        "It does not pay or send anything. An accepted decision is held and is "
+        "published only after the whole run is verified. Copy decision, amount, "
+        "flags, policy_refs, escalate_to and escalation_reason exactly from the "
+        "latest evaluation; anything else is refused. One accepted decision per "
+        f"review; at most {MAX_REJECTED_SAVES} rejected attempts.",
         _PROPOSAL,
         _save_decision,
         read_only=False,
     ),
     _Spec(
         "get_saved_decision",
-        "Return the decision currently saved for this claim, with the evaluation "
+        "Return the published decision for this claim, with the evaluation "
         "and calculation behind it. Use it to answer questions about a decision.",
         _object({"claim_id": _CLAIM_ID}),
         _get_saved_decision,

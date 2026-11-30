@@ -164,6 +164,16 @@ class ReviewHooks:
             "PostToolUseFailure": [blocking(self.post_tool_use_failure)],
         }
 
+    def halt(self, code: str) -> None:
+        """Host only: the run is being stopped. The guard denies every later call
+        and the run can no longer verify."""
+        self._problems.append(code)
+        self._write("halted", code=code)
+
+    def record_event(self, event: str, code: str | None = None) -> bool:
+        """Host only: audit a publication event. False if it could not be written."""
+        return self._write(event, code=code)
+
     def record_verdict(self, problems: list[str]) -> bool:
         """Log the result of verifying a run. False if it could not be written."""
         try:
@@ -253,7 +263,7 @@ class ReviewHooks:
             return {}
 
         # A refused save is still an attempt: it counts against the save limit.
-        if tool_name == SAVE_DECISION_TOOL and self.context.saved is None:
+        if tool_name == SAVE_DECISION_TOOL and self.context.pending is None:
             self.context.count_rejected_save()
         self._write(
             "denied",

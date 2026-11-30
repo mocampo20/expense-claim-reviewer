@@ -1,19 +1,37 @@
-"""Claude Agent SDK options for one review (architecture section 4.5).
+"""The agent: SDK options and the review loop (architecture section 4.5).
 
-``build_options`` only builds and checks configuration. It starts nothing and
-makes no request. The agent loop is a later increment.
+``build_options`` and ``check_configuration`` only build and check configuration.
+They start nothing and make no request. ``run_review`` is the one function that
+connects to the model.
+
+The loop chooses no tool and fixes no order: the model does, within the
+allow-list. The host watches the messages, enforces the limits, and publishes the
+model's accepted proposal only after the whole run has been verified.
 
 How the CLI treats these options at run time is not proven by building them; see
 the live-verification list in ``docs/architecture.md`` section 12.
 """
 
+import asyncio
+import math
 import os
+import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
+import anyio
 import claude_agent_sdk
-from claude_agent_sdk import ClaudeAgentOptions
+from claude_agent_sdk import (
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    ProcessError,
+    ResultError,
+    ResultMessage,
+    Transport,
+)
 
 from .config import (
     API_KEY_VARIABLE,
@@ -24,10 +42,15 @@ from .config import (
 from .hooks import ALLOWED_TOOLS, ReviewHooks
 from .inbox_server import SERVER_NAME as INBOX_SERVER_NAME
 from .inbox_server import stdio_config
-from .prompts import SYSTEM_PROMPT
+from .policy_index import load_policy_index
+from .prompts import SYSTEM_PROMPT, review_prompt
+from .records import load_records
 from .review_context import REVIEW_SERVER_NAME, ReviewContext
 from .review_server import build_review_server
+from .save_gate import GateError, SavedDecision
+from .sdk_evidence import RunMonitor, RunReport
 from .storage import StorageError, contained_directory
+from .trace import ToolTrace
 
 PERMISSION_MODE = "dontAsk"
 
@@ -70,7 +93,17 @@ CLI_SWITCHES: Mapping[str, str] = {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
     "ENABLE_TOOL_SEARCH": "false",
+    # A failed API request ends the run; a person decides whether to run again.
+    "CLAUDE_CODE_MAX_RETRIES": "0",
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
 }
+
+
+def discard_cli_diagnostics(_line: str) -> None:
+    """Keep the CLI's stderr off the console: it is unsanitized text.
+
+    With no callback the SDK lets the child write straight to our stderr.
+    """
 
 
 def bundled_cli() -> Path:
@@ -144,6 +177,7 @@ def build_options(
         extra_args={},
         verbatim_prompts=True,
         hooks=hooks.matchers(),
+        stderr=discard_cli_diagnostics,
         max_turns=settings.max_turns,
         max_budget_usd=float(settings.max_budget_usd),
         session_id=context.session_id,
@@ -200,6 +234,7 @@ def validate_options(
         and not options.add_dirs,
         "prompts": options.system_prompt == SYSTEM_PROMPT
         and options.verbatim_prompts is True,
+        "diagnostics": options.stderr is discard_cli_diagnostics,
         # Compared as bound methods: every callback, matcher and failure policy.
         "hooks": registered == expected_hooks,
         "session": options.session_id == context.session_id
@@ -218,3 +253,298 @@ def validate_options(
     failed = [name for name, passed in checks.items() if not passed]
     if failed:
         raise ConfigError(f"unsafe agent options: {', '.join(failed)}")
+
+
+# --- The review loop ----------------------------------------------------------
+
+# After stopping a run: how long to wait for the CLI to confirm and report usage.
+WIND_DOWN_SECONDS = 5.0
+
+_TURN_LIMIT_SUBTYPE = "error_max_turns"
+_BUDGET_LIMIT_SUBTYPE = "error_max_budget_usd"
+_TOKEN_COUNTS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+# The only shape in which a word reported by the CLI is passed on.
+_REPORTED_WORD = re.compile(r"[a-z][a-z_]{0,59}")
+
+
+class RunStatus(Enum):
+    PUBLISHED = "published"
+    NOT_PUBLISHED = "verified, but the decision could not be published"
+    NO_DECISION = "the agent ended without an accepted decision"
+    UNVERIFIED = "the run could not be verified"
+    LIMIT_REACHED = "a turn or budget limit was reached"
+    SDK_ERROR = "the SDK, the CLI or the API reported a failure"
+    TIMED_OUT = "the wall-clock limit was reached"
+    CANCELLED = "the review was cancelled"
+
+
+class CancelRequest:
+    """Lets the host cancel a run, for example from a Ctrl+C handler."""
+
+    def __init__(self) -> None:
+        self.requested = False
+        # True while a verified decision is being written; too late to cancel.
+        self.committing = False
+        self._on_cancel: Callable[[], object] | None = None
+
+    def cancel(self) -> None:
+        self.requested = True
+        if self._on_cancel is not None:
+            self._on_cancel()
+
+    def bind(self, on_cancel: Callable[[], object] | None) -> None:
+        self._on_cancel = on_cancel
+        if self.requested and on_cancel is not None:
+            on_cancel()
+
+
+def _count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+@dataclass(frozen=True)
+class RunUsage:
+    """What the result message reported. ``None`` means it was not reported."""
+
+    num_turns: int | None
+    duration_ms: int | None
+    duration_api_ms: int | None
+    total_cost_usd: float | None  # the CLI's own estimate, not an invoice
+    tokens: tuple[tuple[str, int], ...]
+
+    @classmethod
+    def from_result(cls, result: ResultMessage | None) -> "RunUsage | None":
+        if result is None:
+            return None
+        cost = result.total_cost_usd
+        if not (
+            type(cost) in (int, float) and math.isfinite(cost) and cost >= 0
+        ):
+            cost = None
+        usage = result.usage if isinstance(result.usage, dict) else {}
+        return cls(
+            num_turns=_count(result.num_turns),
+            duration_ms=_count(result.duration_ms),
+            duration_api_ms=_count(result.duration_api_ms),
+            total_cost_usd=cost,
+            tokens=tuple(
+                (name, usage[name])
+                for name in _TOKEN_COUNTS
+                if _count(usage.get(name)) is not None
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class ReviewOutcome:
+    """How a run ended. Only ``PUBLISHED`` means the claim was reviewed."""
+
+    status: RunStatus
+    details: tuple[str, ...]  # fixed codes and sanitized words, no content
+    report: RunReport
+    usage: RunUsage | None
+    published: SavedDecision | None = None
+
+    @property
+    def reviewed(self) -> bool:
+        return self.status is RunStatus.PUBLISHED
+
+
+def preflight(context: ReviewContext) -> None:
+    """Fail before a run, not during it, if the reference files are unusable."""
+    try:
+        load_records(context.paths)
+        load_policy_index(context.paths)
+    except (StorageError, OSError):
+        raise ConfigError("the company records or policy cannot be read") from None
+
+
+def check_configuration(
+    context: ReviewContext,
+    settings: ReviewSettings,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> ClaudeAgentOptions:
+    """The offline check: everything that is checked before a run, and no more.
+
+    It creates no client, starts no process and cannot make a request. It does
+    not show that the key works or that a live review would succeed.
+    """
+    preflight(context)
+    return build_options(settings, ReviewHooks(context), environ=environ)
+
+
+def _word(value: object) -> str:
+    if isinstance(value, str) and _REPORTED_WORD.fullmatch(value):
+        return value
+    return "unrecognized"
+
+
+def _describe_error(error: Exception) -> list[str]:
+    """The kind of failure only: SDK messages can hold stderr or content."""
+    details = [f"error type: {type(error).__name__}"]
+    if isinstance(error, ProcessError) and type(error.exit_code) is int:
+        details.append(f"CLI exit code: {error.exit_code}")
+    if isinstance(error, ResultError):
+        details.append(f"result: {_word(error.subtype)}")
+    return details
+
+
+def _classify(
+    report: RunReport,
+    monitor: RunMonitor,
+    errors: list[str],
+    *,
+    cancelled: bool,
+    timed_out: bool,
+) -> tuple[RunStatus | None, list[str]]:
+    """Why the run may not publish, or ``(None, [])`` if it may."""
+    if cancelled:
+        return RunStatus.CANCELLED, []
+    if timed_out:
+        return RunStatus.TIMED_OUT, []
+    result = monitor.result
+    subtype = None if result is None else result.subtype
+    reason = None if result is None else result.terminal_reason
+    if subtype == _TURN_LIMIT_SUBTYPE or reason == "max_turns":
+        return RunStatus.LIMIT_REACHED, ["turn limit"]
+    if subtype == _BUDGET_LIMIT_SUBTYPE or "BUDGET_EXCEEDED" in report.problems:
+        return RunStatus.LIMIT_REACHED, ["budget limit"]
+    failed_result = result is not None and (
+        subtype != "success" or result.is_error is not False
+    )
+    if errors or monitor.assistant_errors or failed_result:
+        details = list(errors)
+        details += [f"API error: {_word(e)}" for e in monitor.assistant_errors]
+        if failed_result:
+            details.append(f"result: {_word(subtype)}")
+            if type(result.api_error_status) is int:
+                details.append(f"HTTP status: {result.api_error_status}")
+        return RunStatus.SDK_ERROR, list(dict.fromkeys(details))
+    if not report.verified:
+        return RunStatus.UNVERIFIED, []
+    if not report.proposed:
+        return RunStatus.NO_DECISION, []
+    return None, []
+
+
+async def run_review(
+    context: ReviewContext,
+    settings: ReviewSettings,
+    *,
+    transport: Transport | None = None,
+    show: Callable[[str], object] = lambda _line: None,
+    cancel: CancelRequest | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> ReviewOutcome:
+    """Run one review: one connection, one query, no retry.
+
+    ``save_decision`` only stages the decision. It is published here, after the
+    client has disconnected and the run has been verified; a run that ends any
+    other way writes nothing to the outbox. ``transport`` replaces the CLI in
+    tests. ``show`` receives sanitized trace lines.
+
+    Raises ConfigError before anything is started. If this task is cancelled
+    from outside, the client is disconnected and nothing is published.
+    """
+    cancel = cancel or CancelRequest()
+    preflight(context)
+    hooks = ReviewHooks(context)
+    options = build_options(settings, hooks, environ=environ)
+    context.start_run()
+    monitor = RunMonitor(hooks, settings)
+    trace = ToolTrace(hooks)
+    client = ClaudeSDKClient(options, transport=transport)
+
+    async def receive() -> bool:
+        """Read up to the result. False means: stop, the run cannot verify."""
+        async for message in client.receive_response():
+            for line in trace.lines(message):
+                show(line)
+            if monitor.observe(message) or hooks.problems:
+                return False
+        return True
+
+    errors: list[str] = []
+    query_sent = False
+    consistent = True
+    timed_out = False
+    loop = asyncio.get_running_loop()
+    deadline = anyio.current_time() + settings.timeout_seconds
+    # An anyio scope, not asyncio.wait_for: the SDK's shielded cleanup is only
+    # protected from anyio cancellation.
+    scope = anyio.CancelScope(deadline=deadline)
+    try:
+        try:
+            cancel.bind(lambda: loop.call_soon_threadsafe(scope.cancel))
+            with scope:
+                if not cancel.requested:
+                    await client.connect()
+                    query_sent = True
+                    await client.query(review_prompt(context.claim_id))
+                    consistent = await receive()
+        except Exception as error:
+            errors += _describe_error(error)
+        finally:
+            cancel.bind(None)
+        timed_out = not cancel.requested and anyio.current_time() >= deadline
+
+        if cancel.requested:
+            hooks.halt("RUN_CANCELLED")
+        elif timed_out:
+            hooks.halt("RUN_TIMED_OUT")
+        elif not consistent:
+            hooks.halt("RUN_STOPPED")
+        stopped = cancel.requested or timed_out or not consistent
+        if stopped and query_sent and not errors and monitor.result is None:
+            # Best effort: end the turn and collect the usage it reports.
+            with anyio.move_on_after(WIND_DOWN_SECONDS):
+                try:
+                    await client.interrupt()
+                    async for message in client.receive_response():
+                        for line in trace.lines(message):
+                            show(line)
+                        monitor.observe(message)
+                except Exception:
+                    pass
+    finally:
+        with anyio.CancelScope(shield=True):
+            try:
+                await client.disconnect()
+            except Exception as error:
+                errors.append("disconnect failed")
+                errors += _describe_error(error)
+
+    # Only now: no hook or tool can run any more.
+    report = monitor.verify()
+    usage = RunUsage.from_result(monitor.result)
+    status, details = _classify(
+        report, monitor, errors, cancelled=cancel.requested, timed_out=timed_out
+    )
+    if status is not None:
+        return ReviewOutcome(status, tuple(details), report, usage)
+
+    # No await from here on, so asyncio cannot interrupt the publication.
+    cancel.committing = True
+    try:
+        if cancel.requested:
+            return ReviewOutcome(RunStatus.CANCELLED, (), report, usage)
+        published = context.publish(report.verification(settings.model))
+    except Exception as error:
+        known = isinstance(error, GateError)
+        code = error.code if known else "PUBLICATION_CRASHED"
+        hooks.record_event("publish_failed", code)
+        details = [code] if known else [code, *_describe_error(error)]
+        return ReviewOutcome(RunStatus.NOT_PUBLISHED, tuple(details), report, usage)
+    finally:
+        cancel.committing = False
+    if not hooks.record_event("published"):
+        details = ["AUDIT_FAILED_AFTER_PUBLICATION"]
+    return ReviewOutcome(
+        RunStatus.PUBLISHED, tuple(details), report, usage, published
+    )
