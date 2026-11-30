@@ -126,9 +126,7 @@ def parse_facts(data: object) -> Facts:
 
 
 def _check_quotes(claim: Claim, facts: Facts) -> None:
-    texts = (
-        claim.description, claim.vendor, claim.category, claim.pre_approval or ""
-    )
+    texts = claim.stated_texts
     quotes = [(f"items.{i}.quote", item.quote) for i, item in enumerate(facts.items)]
     quotes += [
         (f"tripwire_notes.{i}.quote", note.quote)
@@ -217,11 +215,13 @@ def validate_facts(claim: Claim, facts: Facts) -> None:
 def cited_reference(claim: Claim) -> tuple[str | None, str | None]:
     """The pre-approval the claim cites (B6), with a reviewer warning or None.
 
-    It is the claim's field, or else exactly one id in the description.
+    It is the claim's field, or else exactly one id in the description and the
+    supplements. A cited id proves nothing: it is checked against the record.
     """
     supplied = (claim.pre_approval or "").strip()
+    texts = (claim.description, *(entry.text for entry in claim.supplements))
     mentioned = sorted(
-        {m.upper() for m in _PREAPPROVAL_ID.findall(claim.description)}
+        {m.upper() for text in texts for m in _PREAPPROVAL_ID.findall(text)}
     )
     if supplied:
         if any(reference != supplied.upper() for reference in mentioned):
@@ -1025,8 +1025,14 @@ _LAST_STEP_CITING_PRECEDENCE = 6
 
 
 def claim_digest(claim: Claim) -> str:
-    """SHA-256 of the canonical claim, used to detect stale data."""
-    return hashlib.sha256(claim.to_json().encode("utf-8")).hexdigest()
+    """SHA-256 of the canonical claim and its supplements, to detect stale data.
+
+    Without supplements it is the digest of the claim alone.
+    """
+    content = claim.to_json() + "".join(
+        entry.model_dump_json() for entry in claim.supplements
+    )
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def _run_checks(ctx: _Context) -> tuple[int, str, _Settled, list[CheckResult]]:

@@ -36,6 +36,8 @@ CLAIM_BOUND_TOOLS = frozenset(
     (INBOX_READ_TOOL, *(review_tool(name) for name in CLAIM_TOOL_NAMES))
 )
 SAVE_DECISION_TOOL = review_tool(SAVE_TOOL)
+# Refused in a question turn, which must not change any decision.
+DECIDING_TOOLS = frozenset((review_tool("evaluate_claim"), SAVE_DECISION_TOOL))
 
 # Serialized size of one tool input; far above any realistic facts or reply.
 MAX_TOOL_INPUT_CHARS = 100_000
@@ -59,6 +61,8 @@ _DENIAL_MESSAGES = {
     "REPLY_HARD_STOP": "The reply breaks a rule for text shown to employees",
     "RUN_COMPROMISED": "This review can no longer be verified. Stop and report "
     "that the claim was not reviewed.",
+    "QUESTION_TURN": "This turn only answers a question. Nothing can be evaluated "
+    "or saved.",
     "GUARD_ERROR": "The call could not be checked.",
 }
 
@@ -217,6 +221,8 @@ class ReviewHooks:
         tool_name = data.get("tool_name")
         if tool_name not in ALLOWED_TOOLS:
             return "TOOL_NOT_ALLOWED", ""
+        if tool_name in DECIDING_TOOLS and not self.context.writes_allowed:
+            return "QUESTION_TURN", ""
         tool_input = data.get("tool_input")
         if not isinstance(tool_input, dict):
             return "INVALID_INPUT", ""

@@ -820,3 +820,197 @@ new command test waited for the full time limit when the plugin check was gone;
 the test now sets a 15-second limit.
 
 No live model request or CLI execution was made while preparing this fix.
+
+## Increment 7: persistent sessions and follow-ups (R3)
+
+Implemented and tested **offline only**. No live review or chat was run, so a
+genuine live resume has not been shown and R3 is not yet demonstrated. Design:
+architecture sections 5.10 and 8.
+
+### Integration evidence supplied by the user (not run in this increment)
+
+The user reports a first real review of CLM-3001: approve, USD 198.00, EX-201, no
+flags, no escalation, revision 1, session
+`7f4ddb4a-1ae7-4d6e-a316-fae064b49002`, 11 turns, 10 tool calls, 20,331 ms,
+estimated USD 0.0577. Both MCP servers worked, the model recovered from rejected
+proposals and publication was verified. The user inspected the JSON and `list`.
+
+### Can that review be resumed?
+
+It saved no session record, but nothing essential is missing. Its files are still
+in `%TEMP%\expense-live`. A **read-only** check during this increment (no client,
+no request, a made-up key, no file changed, no record written) read its review
+record and transcript:
+
+- The record's session id, model (`claude-sonnet-5-5`), 11 turns and cost
+  USD 0.0577195 agree with the report.
+- The real CLI transcript is where the application derives it, and passes every
+  transcript check, including "begins with this claim's review prompt".
+- The adoption preconditions pass.
+
+So `chat --adopt-review-session` can build the record from existing data. SDK and
+CLI versions stay empty, and the transcript's digest at the time of the run is
+unknown. **Whether the CLI can resume it is unverified.** `%TEMP%` may be cleaned
+at any time. The folder cannot be moved: the CLI keys transcripts by directory.
+
+### Modules
+
+| Module | Change |
+| --- | --- |
+| `sessions.py` (new) | Session records, transcript checks, resume preconditions, adoption, commit |
+| `chat_cli.py` (new) | `chat`, `/add` confirmation, turn output |
+| `agent.py` | `resume` options, shared connection code, `run_follow_up`, two statuses |
+| `review_context.py`, `hooks.py`, `review_server.py` | Turn mode; question turns cannot evaluate or save |
+| `models.py`, `storage.py` | `Supplement` and its store; a loaded claim carries them |
+| `engine.py`, `validators.py` | Supplements are quotable, screened claim text; digest covers them |
+| `inbox_server.py`, `save_gate.py` | Labelled amendments; provenance and warning in the record |
+| `prompts.py`, `audit.py`, `config.py`, `cli.py`, `review_cli.py` | Follow-up prompts, four audit events, paths, command, exit codes 11 and 12 |
+
+No new dependency, tool or allow-list entry. `data/` is unchanged. Without
+supplements the claim digest is unchanged, so earlier decisions still match.
+
+### Using it
+
+```powershell
+python -m expense_reviewer chat CLM-3001 --check   # offline
+python -m expense_reviewer chat CLM-3001           # live: costs money
+```
+
+```text
+chat> Which policy was applied?                    live; changes nothing
+chat> /add The two guests were ... to discuss ...  offline; shows the text, asks "yes"
+chat> /reevaluate                                  live; may publish revision N+1
+chat> /status                                      offline
+chat> /exit
+```
+
+`/reevaluate` is accepted only if the claim holds information the current decision
+was not made with. A failed one can be run again by hand. An argument without new
+information changes nothing. The exit code is that of the last live turn.
+
+### Choices and deviations from the architecture
+
+- **Fork per turn** instead of resuming in place, so that failed turns never reach
+  later history. The session id therefore changes with every successful turn;
+  `origin_session_id` and the turn list keep the chain.
+- **No `record_claim_update` tool.** `/add` is a host command, so the model cannot
+  invent or reword information. Nothing is parsed from it, and unlike the earlier
+  design it can never set `receipt` to attached.
+- **No ledger persistence and no reconstruction fallback.**
+- **No corrective retry** of a withheld answer.
+- The follow-up system prompt differs from the review's.
+
+### Limitations
+
+- A supplement cannot resolve everything. A missing receipt stays missing; the
+  claim's `pre_approval` field cannot be replaced; a second id in free text means
+  none is assumed; a blank original description is still `needs_info`. There is no
+  way to attach a receipt: that needs a new claim.
+- Where a gap is about something the claimant says (attendees, purpose), an
+  unverified statement can change the decision, as the original description could.
+  Only the reviewer warning and the finance reviewer guard against a false one.
+- Supplements cannot be edited or removed. After a failed reevaluation the claim
+  has newer information than its decision; `chat` says so, `list` does not.
+- Answers are screened for wording only. Amounts and reasons in them may be wrong;
+  the saved decision printed below is the record. Harmless wording may be withheld.
+- An answer may come from conversation memory without a new lookup.
+- Failed forks and old transcripts stay on disk; nothing deletes them. A rollback
+  does not undo an API request or its cost.
+- No cumulative cost ceiling. Limits apply per turn, and the session's cost figure
+  is a sum of SDK estimates that may count twice (V5).
+- A new `review` replaces the claim's session; the earlier conversation is no
+  longer reachable through the CLI.
+- A crash between publication and the session write leaves `SESSION_STALE`;
+  `--adopt-review-session` repairs it. Other session errors need a new review.
+- Records and transcripts are not signed. These checks stop mistakes, failed
+  turns and model behaviour, not someone who edits local files. Deleting a record
+  and adopting would accept an edited review transcript.
+- One chat per claim. `%TEMP%` and OneDrive are outside these guarantees.
+- A review whose prompt text differs from today's cannot be resumed.
+
+### Unverified live behaviour
+
+Besides V4, V5, V9 and V12 (architecture section 12):
+
+| # | Assumption | If false |
+| --- | --- | --- |
+| V23 | A forked transcript copies the history, beginning with the review prompt, and carries the new session id. | Every follow-up ends `RESUME_NOT_PROVEN`. |
+| V24 | The CLI leaves the resumed transcript byte-identical. | `TRANSCRIPT_CHANGED`, and the session stays refused. **Back up `sessions/` before the first live chat.** |
+| V25 | A resumed run streams no earlier tool calls or messages. | Turns fail verification. |
+| V26 | The transcript is complete once the client has disconnected. | A review saves no session, or a turn is unproven. |
+| V27 | Answers following the follow-up prompt usually pass the hard stops. | Answers are withheld; measure before changing any rule. |
+
+The transcript format of a **plain** review is confirmed against one real file
+(above). Everything about forks rests on the SDK's option documentation, one
+message in the CLI binary and the fake CLI.
+
+### Offline validation
+
+No API request, no CLI process and no cost. `.env` was not opened.
+
+```powershell
+python -m unittest discover -s tests -t .
+python -m unittest tests.test_sessions tests.test_follow_up tests.test_chat_cli tests.test_supplements
+```
+
+For the earlier review (run by the user; these load `.env`, build options and may
+create empty directories, but start nothing). `REVIEW_MODEL` must be the model of
+that run:
+
+```powershell
+$run = "$env:TEMP\expense-live"
+python -m expense_reviewer --runtime-dir $run chat CLM-3001 --adopt-review-session --check
+```
+
+Expected: "can be adopted", then "The local preconditions of a resume are met".
+
+### Live validation (proposed, not executed)
+
+Costs money. Use a plain PowerShell window, not a Claude Code terminal.
+
+1. Back up: `Copy-Item -Recurse "$run\sessions" "$run-sessions-backup"`. To
+   restore, put it back at the same path.
+2. `python -m expense_reviewer --runtime-dir $run chat CLM-3001 --adopt-review-session`
+3. Ask: `For this conversation, the code word is BLUE-HERON. Why was the claim recommended for approval?`
+   Then `/exit`.
+4. In a new window, run the command **without** the adopt flag and ask:
+   `Without calling any tool, what was the code word, and which claim is this?`
+   R3 is shown only if both are right, no tool call precedes the answer, and
+   `/status` lists the earlier session as the start of the chain.
+5. Check that `outbox\CLM-3001.json` is unchanged and still revision 1.
+6. Optionally `/add` one harmless true detail, `/reevaluate`, and check revision 2,
+   its reviewer warning and `sessions\reviews\CLM-3001\r1.json`.
+
+If a turn fails, nothing is retried. Keep the codes and the audit log; change only
+an expectation shown to be wrong, and never drop a check.
+
+### Test results
+
+Run on 2026-11-30, Windows 11, Python 3.10.11:
+`python -m unittest discover -s tests -t .` ran 680 tests (567 earlier, 113 more):
+679 passed, 0 failed, 1 skipped (the symbolic-link test). The 113 new tests also
+pass on their own. Two earlier tests changed: renamed CLI helpers, and `ANSWERED`
+as a second status with exit code 0.
+
+**All restored sessions are simulated.** The fake CLI writes synthetic
+transcripts and "remembers" only by reading them. Real here: the SDK client,
+protocol, hooks, command-line building and transcript reader, the files and, in
+one test, three separate application processes. This is not evidence that a live
+SDK resume works.
+
+`tests/__init__.py` now fails any attempt by the test process to open the real
+`.env`. It does not cover child processes; the new one imports the same guard.
+
+Targeted mutations ran in a scratch copy of `expense_reviewer/`, `tests/` and
+`data/` only (no `.env`, no `ANTHROPIC_`, `CLAUDE` or `REVIEW_` variables),
+against the four new modules; the unmutated copy passed. 17 of 17 were detected:
+transcript claim binding; changed head transcript; modified resumed transcript;
+answer screening (once with the blank-answer check, once alone); reevaluation
+without new information; moved session at publication; question-turn refusal in
+the guard and in the handler; supplements in the claim digest; supplement
+provenance; supplement file binding; the `yes` confirmation; session model;
+adoption limits; resumed id in option validation; session advanced by a failed
+turn. Planning them exposed two untested defences (the handler refusal, and
+adoption over a changed transcript); both tests were added before the run.
+
+No live model request or CLI execution was made, and `.env` was not opened.

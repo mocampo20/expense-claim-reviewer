@@ -15,7 +15,15 @@ from typing import Any, TypeVar
 from pydantic import ValidationError
 
 from .config import Paths
-from .models import Claim, describe_errors, normalize_name, validate_claim_id
+from .models import (
+    MAX_SUPPLEMENT_LENGTH,
+    MAX_SUPPLEMENTS,
+    Claim,
+    Supplement,
+    describe_errors,
+    normalize_name,
+    validate_claim_id,
+)
 
 _DECISIONS = {"approve", "reject", "needs_info", "escalate"}
 
@@ -235,7 +243,8 @@ class ClaimStore:
             raise CorruptFile(f"{path.name}: not a valid claim ({details})") from None
         if claim.id != claim_id:
             raise CorruptFile(f"{path.name}: contains a claim with a different id")
-        return claim
+        # The claim as it stands: the original file plus confirmed supplements.
+        return claim.with_supplements(SupplementStore(self._paths).load(claim))
 
     def load_all(self) -> tuple[list[Claim], list[str]]:
         """Return readable claims by id, plus a message for each unreadable file."""
@@ -281,6 +290,115 @@ class ClaimStore:
         if not is_verified_record(record, claim_id):
             return "unverified decision"
         return f"reviewed: {outcome}"
+
+
+# --- Supplemental information -------------------------------------------------
+
+
+def supplement_text_problem(text: str) -> str | None:
+    """Why ``text`` cannot be stored, or None. What is shown must be what is kept."""
+    if not text.strip():
+        return "it is blank"
+    if text != text.strip():
+        return "it has leading or trailing spaces"
+    if len(text) > MAX_SUPPLEMENT_LENGTH:
+        return f"it is longer than {MAX_SUPPLEMENT_LENGTH} characters"
+    if not text.isprintable():  # the rule the terminal display uses
+        return "it contains line breaks, control, invisible or unusual space characters"
+    return None
+
+
+def original_claim_sha256(claim: Claim) -> str:
+    """The claim file's content alone, without any supplement."""
+    return _sha256(claim.to_json().encode("utf-8"))
+
+
+class SupplementStore:
+    """``inbox/amendments/<claim_id>.json``. The claim file is never touched.
+
+    Only the host writes it, after the user has confirmed the exact text; no tool
+    can. Each file is bound to its claim id and original content. Entries are
+    only added; anything unexpected makes the claim unreadable.
+    """
+
+    def __init__(self, paths: Paths) -> None:
+        self._paths = paths
+
+    def _path(self, claim_id: str) -> Path:
+        directory = contained_directory(self._paths, self._paths.amendments)
+        return _resolve_inside(directory, f"{claim_id}.json")
+
+    def load(self, claim: Claim) -> tuple[Supplement, ...]:
+        """The supplements of an original claim, oldest first."""
+        path = self._path(claim.id)
+        try:
+            content = read_json(path)
+        except MissingFile:
+            return ()
+        invalid = CorruptFile(
+            f"{claim.id}: the supplemental information file is not valid"
+        )
+        if not (
+            isinstance(content, dict)
+            and set(content) == {"claim_id", "original_claim_sha256", "entries"}
+            and content["claim_id"] == claim.id
+            and content["original_claim_sha256"] == original_claim_sha256(claim)
+            and isinstance(content["entries"], list)
+            and 0 < len(content["entries"]) <= MAX_SUPPLEMENTS
+        ):
+            raise invalid
+        try:
+            entries = tuple(Supplement.model_validate(e) for e in content["entries"])
+        except ValidationError:
+            raise invalid from None
+        for number, entry in enumerate(entries, start=1):
+            if entry.id != f"S{number}" or supplement_text_problem(entry.text):
+                raise invalid
+        return entries
+
+    def add(
+        self,
+        claim_id: str,
+        text: str,
+        *,
+        confirmed_at: str,
+        decision_revision: int,
+        session_id: str,
+    ) -> Supplement:
+        """Host only: store text the user has just confirmed, exactly as shown."""
+        problem = supplement_text_problem(text)
+        if problem is not None:
+            raise StorageError(f"the information cannot be stored: {problem}")
+        claim = ClaimStore(self._paths).load(claim_id)
+        existing = claim.supplements
+        if len(existing) >= MAX_SUPPLEMENTS:
+            raise StorageError(f"a claim can hold {MAX_SUPPLEMENTS} supplements")
+        if any(entry.text == text for entry in existing):
+            raise StorageError("this information is already recorded")
+        entry = Supplement(
+            id=f"S{len(existing) + 1}",
+            text=text,
+            source="chat_user",
+            verified=False,
+            confirmed_at=confirmed_at,
+            decision_revision=decision_revision,
+            session_id=session_id,
+        )
+        content = {
+            "claim_id": claim_id,
+            "original_claim_sha256": original_claim_sha256(claim),
+            "entries": [e.model_dump() for e in (*existing, entry)],
+        }
+        try:
+            replace_file_atomically(
+                self._path(claim_id),
+                json.dumps(content, ensure_ascii=False, indent=2) + "\n",
+            )
+        except OSError as error:
+            raise StorageError(
+                f"{claim_id}: the information cannot be saved ({error.strerror})"
+            ) from None
+        return entry
 
 
 # --- Decisions ----------------------------------------------------------------

@@ -25,6 +25,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    PrivateAttr,
     ValidationError,
     model_validator,
 )
@@ -94,6 +95,28 @@ RequiredText = Annotated[
 
 # --- Claim --------------------------------------------------------------------
 
+MAX_SUPPLEMENT_LENGTH = 1000
+MAX_SUPPLEMENTS = 10
+
+
+class Supplement(BaseModel):
+    """Information a chat user added after intake, kept exactly as confirmed.
+
+    It is an assertion, never a record: ``verified`` cannot be true, and it
+    changes no claim field (so not ``receipt`` either).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    id: Annotated[str, Field(pattern=r"^S[1-9][0-9]?$")]
+    text: Annotated[str, Field(min_length=1, max_length=MAX_SUPPLEMENT_LENGTH)]
+    source: Literal["chat_user"]
+    verified: Literal[False]
+    confirmed_at: Annotated[str, AfterValidator(_check_timestamp)]
+    # What the user was looking at when adding it.
+    decision_revision: Annotated[int, Field(ge=0)]
+    session_id: Annotated[str, Field(max_length=MAX_TEXT_LENGTH)]
+
 
 class Claim(BaseModel):
     """One expense claim, in the format of ``data/claims.json``.
@@ -116,6 +139,27 @@ class Claim(BaseModel):
     receipt: Literal["attached", "missing"]
     pre_approval: Annotated[str, Field(max_length=MAX_TEXT_LENGTH)] | None = None
     description: Annotated[str, Field(max_length=MAX_DESCRIPTION_LENGTH)]
+
+    # Not a claim field: never serialized into the claim file. Only the claim
+    # store sets it, from the separate supplement file.
+    _supplements: tuple[Supplement, ...] = PrivateAttr(default=())
+
+    @property
+    def supplements(self) -> tuple[Supplement, ...]:
+        return self._supplements
+
+    def with_supplements(self, supplements: Collection[Supplement]) -> "Claim":
+        combined = self.model_copy()
+        combined._supplements = tuple(supplements)
+        return combined
+
+    @property
+    def stated_texts(self) -> tuple[str, ...]:
+        """Everything somebody typed about this claim. All of it is untrusted."""
+        original = (
+            self.description, self.vendor, self.category, self.pre_approval or ""
+        )
+        return (*original, *(entry.text for entry in self._supplements))
 
     @property
     def submitted_on(self) -> date:

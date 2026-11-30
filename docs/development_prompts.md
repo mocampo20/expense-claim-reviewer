@@ -1357,3 +1357,233 @@ Instead, report the blocker, identify the minimum additional diagnostic informat
 
 Stop after completing this corrective task. Do not proceed to the next implementation increment.
 ````
+
+## Prompt #010
+
+````text
+# Prompt #010 — Increment 7: Persistent Sessions and Follow-up Conversations
+
+## 1. Context
+
+The application has successfully completed its first real end-to-end agent review.
+
+CLM-3001 produced:
+
+- Decision: approve
+- Approved amount: USD 198.00
+- Policy references: EX-201
+- Flags: none
+- Escalate to: none
+- Published revision: 1
+- SDK session ID: 7f4ddb4a-1ae7-4d6e-a316-fae064b49002
+- Turns: 11
+- Tool calls: 10
+- Duration: 20,331 ms
+- Estimated API cost: USD 0.0577
+
+Both MCP servers worked, the model recovered from rejected tool proposals, and verified publication succeeded.
+
+The generated JSON and the CLI list status were manually inspected.
+
+The plugin initialization correction from prompt #009.1 has been committed and pushed.
+
+Current baseline:
+
+- 567 automated tests.
+- 566 passed, 0 failed, 1 skipped.
+- Existing security and publication safeguards remain mandatory.
+
+## 2. Objective
+
+Implement requirement R3: persistent per-claim conversational sessions, follow-up questions, and safe reevaluation when additional information is provided.
+
+Use genuine Claude Agent SDK session resumption.
+
+Do not simulate persistence by merely reconstructing previous conversations in a new prompt.
+
+## 3. Implementation requirements
+
+### A. Session persistence
+
+- Persist the actual SDK session identifier for each claim.
+- Associate the session with the correct claim and verified review.
+- Support restoring the session after the application process exits.
+- Inspect the installed SDK interfaces to determine the correct use of session resumption.
+- Account for SDK transcript storage, working directory requirements, and session availability.
+- Keep session metadata and runtime transcripts outside version control.
+- Prevent cross-claim session reuse.
+- Handle missing, corrupted, mismatched or unavailable sessions gracefully.
+- Never silently start a new session and report it as a resumed session.
+
+Consider whether the earlier successful review can be resumed with its existing metadata. If not, document why without inventing missing session data.
+
+### B. Follow-up CLI
+
+Implement a clear CLI command, preferably:
+
+```powershell
+python -m expense_reviewer chat CLM-3001
+```
+
+The command should:
+
+- Restore the correct existing session.
+- Accept multiple follow-up questions.
+- Display agent responses and relevant tool traces.
+- Provide a clear way to exit.
+- Preserve session continuity across application restarts.
+- Explain missing-session errors clearly.
+- Display cost and usage metadata when available.
+- Warn the user that live conversations can consume API credits.
+
+Reuse existing configuration, security, auditing and SDK orchestration wherever appropriate.
+
+### C. Informational follow-ups
+
+Allow questions about the previous decision, such as:
+
+- Why was this claim approved?
+- Which policy was applied?
+- How was the approved amount calculated?
+- What documentation is missing?
+- Why was this claim escalated?
+
+Informational questions must not automatically modify the saved decision or increment its revision.
+
+The agent must be able to retrieve verified decision information through authorized tools.
+
+### D. Additional information and reevaluation
+
+Support cases where the user provides new information that may resolve an earlier decision.
+
+Design a minimal, structured mechanism for recording supplemental claim information.
+
+Requirements:
+
+- Preserve the original claim and source records.
+- Associate supplemental information with the correct claim.
+- Preserve provenance and distinguish user assertions from verified records.
+- Do not treat a user's statement as proof that a receipt or preapproval exists.
+- Do not fabricate documentation, employee records or policy exceptions.
+- Treat supplemental information as untrusted data.
+- Require explicit user confirmation before persisting material claim updates.
+- Prevent the model from inventing or silently modifying user-provided information.
+- Reevaluate using the existing deterministic Policy Engine.
+- Preserve all applicable Save Gate validations.
+- Publish a new decision revision only after successful verification.
+- Preserve the earlier verified decision when reevaluation fails.
+- Do not overwrite original sample data.
+
+If a new MCP tool is necessary, keep its permissions narrowly scoped and update the exact allowlist, descriptions, hooks and verification tests accordingly.
+
+### E. Run verification and security
+
+Adapt the existing run verification to distinguish:
+
+1. A successful informational follow-up without publication.
+2. A successful reevaluation with verified publication.
+3. A failed or interrupted follow-up.
+
+Do not require a new financial decision for every successful conversational turn.
+
+Preserve:
+
+- Explicit MCP tool allowlists.
+- Disabled built-in tools.
+- Strict MCP configuration.
+- Plugin initialization restrictions introduced in prompt #009.1.
+- Claim isolation.
+- Hook enforcement and sanitized auditing.
+- Turn, budget and timeout limits.
+- No automatic retries of failed runs.
+- Verified publication.
+- Revision conflict protection.
+
+A resumed session must not bypass current security settings or reuse stale evaluation evidence as authorization for a new decision.
+
+Ensure failed or unverified conversational turns cannot authorize future claim updates or publications. Document any SDK transcript rollback limitations.
+
+## 4. Credentials and API restrictions
+
+A real API key is now configured locally.
+
+You are NOT authorized to consume API credits.
+
+- Do not read or inspect the real `.env` file.
+- Do not display, retrieve or log credentials.
+- Do not execute live model requests.
+- Do not execute a real review or chat session.
+- Do not use Claude Code authentication as a substitute.
+- Isolate all tests from the real `.env`, including subprocesses.
+- Use fictitious credentials, temporary runtime directories, synthetic events and the existing fake CLI infrastructure.
+
+Any real integration validation will be performed separately by the user.
+
+## 5. Testing
+
+Add focused regression tests covering:
+
+- Persisting a real SDK session identifier from a verified simulated run.
+- Correct resume configuration.
+- Session restoration across separate application processes.
+- Multiple follow-up questions.
+- Missing and corrupted sessions.
+- Cross-claim session isolation.
+- Informational follow-ups preserving decision contents and revision.
+- Supplemental information provenance and confirmation.
+- Reevaluation through the existing engine and Save Gate.
+- Successful publication of an updated revision.
+- Preservation of the previous decision after a failed update.
+- Rejection of unauthorized tools or unsafe resumed-session behavior.
+- Cost, timeout and cancellation handling.
+- Protection against accessing real credentials during testing.
+
+Use real installed SDK interfaces with the fake CLI where appropriate.
+
+Clearly distinguish simulated session restoration from genuine live SDK session resumption.
+
+Run the focused tests and the complete regression suite.
+
+Perform only meaningful targeted mutation tests, with a maximum of 20. This is a ceiling, not a target. Avoid redundant mutations and run them in a scratch copy without real credentials.
+
+## 6. Scope
+
+Do not implement Streamlit, batch processing or unrelated bonus features.
+
+Do not undertake broad refactoring.
+
+Do not resolve unrelated Policy Engine or reply-validation backlog items in this increment unless a specific issue directly blocks safe session support.
+
+Do not modify original data or expected financial outcomes.
+
+Do not introduce unnecessary dependencies.
+
+Do not commit or push.
+
+## 7. Documentation and final report
+
+Append this prompt to `docs/development_prompts.md`.
+
+Update implementation notes and only the relevant architecture sections.
+
+Keep documentation concise.
+
+Report:
+
+1. How genuine SDK session resumption is implemented.
+2. Session storage and lifecycle.
+3. CLI usage and example follow-up workflow.
+4. How informational questions differ from reevaluations.
+5. How supplemental information is recorded and confirmed.
+6. Files changed.
+7. Security controls preserved or added.
+8. Regression test results.
+9. Targeted mutation results, if performed.
+10. Remaining limitations and unverified live SDK behavior.
+11. Confirmation that no real credentials were accessed and no API credits were consumed.
+12. Manual offline and live validation procedures for the user.
+
+Include the successful CLM-3001 baseline as user-provided integration evidence, not as a test executed during this increment.
+
+Stop after implementing and validating persistent sessions. Do not proceed to the next increment.
+````

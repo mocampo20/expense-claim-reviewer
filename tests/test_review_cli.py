@@ -347,10 +347,12 @@ class LiveCommandTests(ReviewCommandCase):
     def test_every_unsuccessful_status_has_its_own_exit_code(self):
         self.assertEqual(set(review_cli.EXIT_CODES), set(RunStatus))
         codes = list(review_cli.EXIT_CODES.values())
-        self.assertEqual(len(set(codes)), len(codes))
+        failures = [c for c in codes if c != 0]
+        self.assertEqual(len(set(failures)), len(failures))
+        self.assertNotIn(review_cli.EXIT_SESSION, codes)
         self.assertEqual(
             [s for s, c in review_cli.EXIT_CODES.items() if c == 0],
-            [RunStatus.PUBLISHED],
+            [RunStatus.PUBLISHED, RunStatus.ANSWERED],
         )
 
     def test_an_unexpected_failure_shows_only_its_type(self):
@@ -384,7 +386,7 @@ class CtrlCHandlerTests(unittest.TestCase):
 
     def test_the_first_press_cancels_and_the_second_forces(self):
         cancel = CancelRequest()
-        with self.quietly(), review_cli._ctrl_c(cancel):
+        with self.quietly(), review_cli.ctrl_c(cancel):
             self.press()
             self.assertTrue(cancel.requested)
             with self.assertRaises(KeyboardInterrupt):
@@ -393,7 +395,7 @@ class CtrlCHandlerTests(unittest.TestCase):
     def test_presses_while_publishing_are_ignored(self):
         cancel = CancelRequest()
         cancel.committing = True
-        with self.quietly(), review_cli._ctrl_c(cancel):
+        with self.quietly(), review_cli.ctrl_c(cancel):
             self.press()
             self.press()
         self.assertFalse(cancel.requested)

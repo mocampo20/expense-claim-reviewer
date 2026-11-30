@@ -1,6 +1,7 @@
-"""Command-line interface: submit, import, list and review.
+"""Command-line interface: submit, import, list, review and chat.
 
-Only ``review`` without ``--check`` calls a model (see ``review_cli.py``).
+Only ``review`` and ``chat`` without ``--check`` call a model (see
+``review_cli.py`` and ``chat_cli.py``).
 """
 
 import argparse
@@ -280,6 +281,23 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="offline configuration check only; makes no model request",
     )
+    chatter = commands.add_parser(
+        "chat",
+        help="ask follow-up questions about a reviewed claim (live: can cost money)",
+    )
+    chatter.add_argument("claim_id", metavar="CLAIM_ID")
+    chatter.add_argument(
+        "--check",
+        action="store_true",
+        help="offline check that the session could be resumed; writes no record "
+        "and makes no model request",
+    )
+    chatter.add_argument(
+        "--adopt-review-session",
+        action="store_true",
+        help="rebuild a missing, invalid or outdated session record from the "
+        "current verified review, if its transcript is still here",
+    )
     return parser
 
 
@@ -301,6 +319,15 @@ def main(argv: list[str] | None = None) -> int:
             from .review_cli import review
 
             return review(paths, args.claim_id, check=args.check)
+        if args.command == "chat":
+            from .chat_cli import chat
+
+            return chat(
+                paths,
+                args.claim_id,
+                check=args.check,
+                adopt=args.adopt_review_session,
+            )
         return cmd_list(paths)
     except StorageError as error:
         _print_error(str(error))

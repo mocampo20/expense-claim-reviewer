@@ -6,12 +6,16 @@ model: which calls happen, in which order, and how the run ends. The ``inbox``
 result is built from the server's own payload function without starting it
 (``test_sdk_protocol.py`` starts the real one).
 
-Nothing here shows how the real CLI or a model behaves.
+Nothing here shows how the real CLI or a model behaves. In particular, the
+transcripts it can write are **synthetic**: their shape is this project's
+assumption about the CLI's files, so tests that resume from them show the
+application's handling of a session, not a live SDK resume.
 """
 
 import asyncio
 import itertools
 import json
+import uuid
 from unittest import mock
 
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
@@ -19,6 +23,7 @@ from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITra
 from expense_reviewer.hooks import ALLOWED_TOOLS
 from expense_reviewer.inbox_server import claim_payload
 from expense_reviewer.review_context import INBOX_READ_TOOL, review_tool
+from expense_reviewer.sessions import transcript_path
 from tests.gate_helpers import proposal_for
 from tests.sdk_helpers import MODEL
 from tests.test_sdk_protocol import READY, FakeCli
@@ -38,6 +43,39 @@ def forbid_real_cli(test):
     test.addCleanup(patcher.stop)
 
 
+def transcript_entries(session_id, prompt, answer):
+    """One synthetic exchange: the user's prompt and a final answer."""
+    return [
+        {
+            "type": role,
+            "uuid": str(uuid.uuid4()),
+            "sessionId": session_id,
+            "message": {"role": role, "content": content},
+        }
+        for role, content in (
+            ("user", prompt),
+            ("assistant", [{"type": "text", "text": answer}]),
+        )
+    ]
+
+
+def read_transcript(paths, session_id):
+    text = transcript_path(paths, session_id).read_text("utf-8")
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def write_transcript(paths, session_id, entries):
+    """Write ``entries`` as that session's file, chained like a conversation."""
+    parent, lines = None, []
+    for entry in entries:
+        entry = {**entry, "sessionId": session_id, "parentUuid": parent}
+        parent = entry["uuid"]
+        lines.append(json.dumps(entry))
+    path = transcript_path(paths, session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", "utf-8", newline="\n")
+
+
 class ScriptedCli(FakeCli):
     """Runs ``script(driver)`` when the SDK sends the prompt."""
 
@@ -50,8 +88,13 @@ class ScriptedCli(FakeCli):
         initialize_response=READY,
         answer_interrupt=True,
         result_on_interrupt=None,
+        persist=None,
     ):
+        """``persist`` makes the fake keep a synthetic transcript when it sends a
+        result: ``{"parent": id}`` copies that session's history into this one, as
+        a forked resume would; ``{"parent": None}`` starts an empty history."""
         super().__init__(initialize_response)
+        self.persist = persist
         self.driver = Driver(context, case, self)
         self.script = script
         self.answer_interrupt = answer_interrupt
@@ -59,6 +102,15 @@ class ScriptedCli(FakeCli):
         self.interrupts = 0
         self.script_error = None
         self._task = None
+
+    def save_transcript(self, answer):
+        if self.persist is None:
+            return
+        context, parent = self.driver.context, self.persist["parent"]
+        history = [] if parent is None else read_transcript(context.paths, parent)
+        prompt = self.prompts[0]["message"]["content"]
+        exchange = transcript_entries(context.session_id, prompt, answer)
+        write_transcript(context.paths, context.session_id, history + exchange)
 
     @property
     def closed(self):
@@ -193,6 +245,7 @@ class Driver:
             "usage": USAGE,
         }
         message.update(changes)
+        self.cli.save_transcript(str(message.get("result", "done")))
         self.cli.emit({k: v for k, v in message.items() if v is not ...})
 
     # --- Tool calls -----------------------------------------------------------

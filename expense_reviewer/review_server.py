@@ -282,6 +282,7 @@ _FACTS_HINT = "Correct the facts using only what the claim says, then evaluate a
 
 
 def _evaluate_claim(context: ReviewContext, args: dict[str, Any]) -> _Outcome:
+    context.require_writes_allowed()
     claim = _bound_claim(context, args)
     if len(context.evaluations) >= MAX_EVALUATIONS:
         raise ToolFailure(
@@ -370,6 +371,7 @@ def _gate_failure(error: GateError) -> ToolFailure:
 
 def _save_decision(context: ReviewContext, args: dict[str, Any]) -> _Outcome:
     """Only ``args``, the proposal, comes from the model."""
+    context.require_writes_allowed()
     context.require_save_allowed()
     claim = _bound_claim(context, args)
     recorded = context.latest_evaluation
@@ -468,9 +470,15 @@ def _get_saved_decision(context: ReviewContext, args: dict[str, Any]) -> _Outcom
         evaluation.pop("review_warnings", None)
     except (KeyError, TypeError, ValueError, ArithmeticError):
         raise corrupt from None
-    return _Outcome(
-        {"revision": revision, "decision": deliverable, "evaluation": evaluation}
-    )
+    payload = {"revision": revision, "decision": deliverable, "evaluation": evaluation}
+    # Present only when information arrived after the decision was made.
+    if evaluation.get("claim_digest") != claim_digest(claim):
+        used = {entry.get("id") for entry in record.get("supplements", ())}
+        payload["claim_changed_since_decision"] = True
+        payload["amendments_not_in_decision"] = [
+            entry.id for entry in claim.supplements if entry.id not in used
+        ]
+    return _Outcome(payload)
 
 
 # --- Input schemas ------------------------------------------------------------
@@ -573,7 +581,7 @@ _FACTS = _object(
                         "null only if the claim does not itemise it.",
                     ),
                     "quote": _text(
-                        "Verbatim claim text that supports the kind.",
+                        "Verbatim claim or amendment text that supports the kind.",
                         MAX_DESCRIPTION_LENGTH,
                     ),
                     "details": _DETAILS,
@@ -717,7 +725,9 @@ _SPECS = (
     _Spec(
         "get_saved_decision",
         "Return the published decision for this claim, with the evaluation "
-        "and calculation behind it. Use it to answer questions about a decision.",
+        "and calculation behind it. Use it to answer questions about a decision. "
+        "If claim_changed_since_decision is true, the decision does not reflect "
+        "the latest information.",
         _object({"claim_id": _CLAIM_ID}),
         _get_saved_decision,
     ),

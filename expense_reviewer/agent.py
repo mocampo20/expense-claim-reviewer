@@ -1,8 +1,8 @@
-"""The agent: SDK options and the review loop (architecture section 4.5).
+"""The agent: SDK options, the review loop and follow-up turns (sections 4.5, 8).
 
 ``build_options`` and ``check_configuration`` only build and check configuration.
-They start nothing and make no request. ``run_review`` is the one function that
-connects to the model.
+They start nothing and make no request. ``run_review`` and ``run_follow_up`` are
+the only functions that connect to the model.
 
 The loop chooses no tool and fixes no order: the model does, within the
 allow-list. The host watches the messages, enforces the limits, and publishes the
@@ -19,7 +19,7 @@ import os
 import re
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from claude_agent_sdk import (
     Transport,
 )
 
+from . import sessions
 from .config import (
     API_KEY_VARIABLE,
     ConfigError,
@@ -44,14 +45,22 @@ from .hooks import ALLOWED_TOOLS, ReviewHooks
 from .inbox_server import SERVER_NAME as INBOX_SERVER_NAME
 from .inbox_server import stdio_config
 from .policy_index import load_policy_index
-from .prompts import SYSTEM_PROMPT, review_prompt
+from .prompts import (
+    CHAT_SYSTEM_PROMPT,
+    MAX_QUESTION_LENGTH,
+    SYSTEM_PROMPT,
+    question_prompt,
+    reevaluation_prompt,
+    review_prompt,
+)
 from .records import load_records
-from .review_context import REVIEW_SERVER_NAME, ReviewContext
+from .review_context import REVIEW_SERVER_NAME, ReviewContext, TurnMode
 from .review_server import build_review_server
 from .save_gate import GateError, SavedDecision
 from .sdk_evidence import RunMonitor, RunReport
 from .storage import StorageError, contained_directory
 from .trace import ToolTrace
+from .validators import check_hard_stops
 
 PERMISSION_MODE = "dontAsk"
 
@@ -169,11 +178,15 @@ def build_options(
     hooks: ReviewHooks,
     *,
     environ: Mapping[str, str] | None = None,
+    resume: str | None = None,
 ) -> ClaudeAgentOptions:
-    """The options for the review that ``hooks`` is bound to.
+    """The options for the query that ``hooks`` is bound to.
 
     ``environ`` is the environment the CLI will inherit; by default this
-    process's own. Raises ConfigError rather than build anything unsafe.
+    process's own. ``resume`` is the verified session a follow-up continues: the
+    SDK forks it into the context's own new session id. Every other safeguard is
+    built again from the current settings; nothing comes from the old session.
+    Raises ConfigError rather than build anything unsafe.
     """
     require_no_conflicting_variables(os.environ if environ is None else environ)
     context = hooks.context
@@ -189,7 +202,7 @@ def build_options(
 
     options = ClaudeAgentOptions(
         model=settings.model,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT if resume is None else CHAT_SYSTEM_PROMPT,
         # Capabilities: no built-in tool, our two servers, our nine tools.
         tools=[],
         allowed_tools=list(ALLOWED_TOOLS),
@@ -213,6 +226,8 @@ def build_options(
         max_turns=settings.max_turns,
         max_budget_usd=float(settings.max_budget_usd),
         session_id=context.session_id,
+        resume=resume,
+        fork_session=resume is not None,
         cwd=str(workspace),
         cli_path=str(cli),
         # Merged over the inherited environment. Never on the command line.
@@ -222,12 +237,23 @@ def build_options(
             API_KEY_VARIABLE: settings.api_key,
         },
     )
-    validate_options(options, settings, hooks)
+    validate_options(options, settings, hooks, resume=resume)
     return options
 
 
+def _is_session_id(value: str) -> bool:
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
 def validate_options(
-    options: ClaudeAgentOptions, settings: ReviewSettings, hooks: ReviewHooks
+    options: ClaudeAgentOptions,
+    settings: ReviewSettings,
+    hooks: ReviewHooks,
+    *,
+    resume: str | None = None,
 ) -> None:
     """Raise ConfigError unless the options still have every safeguard.
 
@@ -265,15 +291,20 @@ def validate_options(
         and not options.plugins
         and not options.agents
         and not options.add_dirs,
-        "prompts": options.system_prompt == SYSTEM_PROMPT
+        "prompts": options.system_prompt
+        == (SYSTEM_PROMPT if resume is None else CHAT_SYSTEM_PROMPT)
         and options.verbatim_prompts is True,
+        # A review starts fresh; only a follow-up context resumes.
+        "turn mode": (context.mode is TurnMode.REVIEW) == (resume is None),
         "diagnostics": options.stderr is discard_cli_diagnostics,
         # Compared as bound methods: every callback, matcher and failure policy.
         "hooks": registered == expected_hooks,
         "session": options.session_id == context.session_id
-        and options.resume is None
+        and options.resume == resume
+        and (resume is None or (_is_session_id(resume) and resume != options.session_id))
+        and options.fork_session is (resume is not None)
         and options.continue_conversation is False
-        and options.fork_session is False
+        and options.resume_session_at is None
         and options.session_store is None,
         "directories": options.cwd == str(context.paths.workspace.resolve())
         and options.env.get("CLAUDE_CONFIG_DIR")
@@ -314,6 +345,8 @@ class RunStatus(Enum):
     SDK_ERROR = "the SDK, the CLI or the API reported a failure"
     TIMED_OUT = "the wall-clock limit was reached"
     CANCELLED = "the review was cancelled"
+    ANSWERED = "the follow-up question was answered; no decision changed"
+    ANSWER_WITHHELD = "the verified turn has no answer that may be shown"
 
 
 class CancelRequest:
@@ -375,13 +408,17 @@ class RunUsage:
 
 @dataclass(frozen=True)
 class ReviewOutcome:
-    """How a run ended. Only ``PUBLISHED`` means the claim was reviewed."""
+    """How a run ended. Only ``PUBLISHED`` means a decision was published."""
 
     status: RunStatus
     details: tuple[str, ...]  # fixed codes and sanitized words, no content
     report: RunReport
     usage: RunUsage | None
     published: SavedDecision | None = None
+    # Only for ANSWERED: model text that passed the reply hard stops.
+    answer: str | None = None
+    # Set when the run succeeded but its session could not be saved.
+    session_problem: str | None = None
 
     @property
     def reviewed(self) -> bool:
@@ -402,6 +439,7 @@ def check_configuration(
     settings: ReviewSettings,
     *,
     environ: Mapping[str, str] | None = None,
+    resume: str | None = None,
 ) -> ClaudeAgentOptions:
     """The offline check: everything that is checked before a run, and no more.
 
@@ -409,7 +447,9 @@ def check_configuration(
     not show that the key works or that a live review would succeed.
     """
     preflight(context)
-    return build_options(settings, ReviewHooks(context), environ=environ)
+    return build_options(
+        settings, ReviewHooks(context), environ=environ, resume=resume
+    )
 
 
 def _word(value: object) -> str:
@@ -435,8 +475,12 @@ def _classify(
     *,
     cancelled: bool,
     timed_out: bool,
+    needs_decision: bool = True,
 ) -> tuple[RunStatus | None, list[str]]:
-    """Why the run may not publish, or ``(None, [])`` if it may."""
+    """Why the run failed, or ``(None, [])`` if it did not.
+
+    A question turn needs no decision; every other check applies to it too.
+    """
     if cancelled:
         return RunStatus.CANCELLED, []
     if timed_out:
@@ -461,35 +505,46 @@ def _classify(
         return RunStatus.SDK_ERROR, list(dict.fromkeys(details))
     if not report.verified:
         return RunStatus.UNVERIFIED, []
-    if not report.proposed:
+    if not report.proposed and needs_decision:
         return RunStatus.NO_DECISION, []
     return None, []
 
 
-async def run_review(
-    context: ReviewContext,
+@dataclass(frozen=True)
+class _Conversation:
+    """One finished connection: what the host saw, before any judgement."""
+
+    monitor: RunMonitor
+    report: RunReport
+    usage: RunUsage | None
+    errors: list[str]
+    timed_out: bool
+    query_sent: bool
+
+    def classify(
+        self, cancelled: bool, *, needs_decision: bool = True
+    ) -> tuple[RunStatus | None, list[str]]:
+        return _classify(
+            self.report,
+            self.monitor,
+            self.errors,
+            cancelled=cancelled,
+            timed_out=self.timed_out,
+            needs_decision=needs_decision,
+        )
+
+
+async def _converse(
     settings: ReviewSettings,
+    hooks: ReviewHooks,
+    options: ClaudeAgentOptions,
+    prompt: str,
     *,
-    transport: Transport | None = None,
-    show: Callable[[str], object] = lambda _line: None,
-    cancel: CancelRequest | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> ReviewOutcome:
-    """Run one review: one connection, one query, no retry.
-
-    ``save_decision`` only stages the decision. It is published here, after the
-    client has disconnected and the run has been verified; a run that ends any
-    other way writes nothing to the outbox. ``transport`` replaces the CLI in
-    tests. ``show`` receives sanitized trace lines.
-
-    Raises ConfigError before anything is started. If this task is cancelled
-    from outside, the client is disconnected and nothing is published.
-    """
-    cancel = cancel or CancelRequest()
-    preflight(context)
-    hooks = ReviewHooks(context)
-    options = build_options(settings, hooks, environ=environ)
-    context.start_run()
+    transport: Transport | None,
+    show: Callable[[str], object],
+    cancel: CancelRequest,
+) -> _Conversation:
+    """One connection, one query, no retry; then disconnect and verify."""
     monitor = RunMonitor(hooks, settings)
     trace = ToolTrace(hooks)
     client = ClaudeSDKClient(options, transport=transport)
@@ -519,7 +574,7 @@ async def run_review(
                 if not cancel.requested:
                     await client.connect()
                     query_sent = True
-                    await client.query(review_prompt(context.claim_id))
+                    await client.query(prompt)
                     consistent = await receive()
         except Exception as error:
             errors += _describe_error(error)
@@ -556,28 +611,252 @@ async def run_review(
     # Only now: no hook or tool can run any more.
     report = monitor.verify()
     usage = RunUsage.from_result(monitor.result)
-    status, details = _classify(
-        report, monitor, errors, cancelled=cancel.requested, timed_out=timed_out
-    )
-    if status is not None:
-        return ReviewOutcome(status, tuple(details), report, usage)
+    return _Conversation(monitor, report, usage, errors, timed_out, query_sent)
 
-    # No await from here on, so asyncio cannot interrupt the publication.
-    cancel.committing = True
+
+def _publish(
+    context: ReviewContext,
+    settings: ReviewSettings,
+    hooks: ReviewHooks,
+    run: _Conversation,
+    cancel: CancelRequest,
+    before: Callable[[], object] = lambda: None,
+) -> ReviewOutcome:
+    """Publish a verified proposal. ``before`` is a last check that may refuse."""
+    report, usage = run.report, run.usage
     try:
         if cancel.requested:
             return ReviewOutcome(RunStatus.CANCELLED, (), report, usage)
+        before()
         published = context.publish(report.verification(settings.model))
     except Exception as error:
-        known = isinstance(error, GateError)
+        known = isinstance(error, (GateError, sessions.SessionError))
         code = error.code if known else "PUBLICATION_CRASHED"
         hooks.record_event("publish_failed", code)
         details = [code] if known else [code, *_describe_error(error)]
         return ReviewOutcome(RunStatus.NOT_PUBLISHED, tuple(details), report, usage)
-    finally:
-        cancel.committing = False
+    details = []
     if not hooks.record_event("published"):
         details = ["AUDIT_FAILED_AFTER_PUBLICATION"]
     return ReviewOutcome(
         RunStatus.PUBLISHED, tuple(details), report, usage, published
     )
+
+
+def _reported_cost(run: _Conversation) -> float | None:
+    return None if run.usage is None else run.usage.total_cost_usd
+
+
+async def run_review(
+    context: ReviewContext,
+    settings: ReviewSettings,
+    *,
+    transport: Transport | None = None,
+    show: Callable[[str], object] = lambda _line: None,
+    cancel: CancelRequest | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> ReviewOutcome:
+    """Run one review: one connection, one query, no retry.
+
+    ``save_decision`` only stages the decision. It is published here, after the
+    client has disconnected and the run has been verified; a run that ends any
+    other way writes nothing to the outbox. A published review then becomes the
+    claim's session for follow-ups. ``transport`` replaces the CLI in tests.
+    ``show`` receives sanitized trace lines.
+
+    Raises ConfigError before anything is started. If this task is cancelled
+    from outside, the client is disconnected and nothing is published.
+    """
+    cancel = cancel or CancelRequest()
+    preflight(context)
+    hooks = ReviewHooks(context)
+    options = build_options(settings, hooks, environ=environ)
+    context.start_run()
+    run = await _converse(
+        settings, hooks, options, review_prompt(context.claim_id),
+        transport=transport, show=show, cancel=cancel,
+    )
+    status, details = run.classify(cancel.requested)
+    if status is not None:
+        return ReviewOutcome(status, tuple(details), run.report, run.usage)
+
+    # No await from here on, so asyncio cannot interrupt the publication.
+    cancel.committing = True
+    try:
+        outcome = _publish(context, settings, hooks, run, cancel)
+        if not outcome.reviewed:
+            return outcome
+        try:
+            sessions.record_review(
+                context.paths,
+                context.claim_id,
+                # As the SDK reported it; verification required it to be ours.
+                run.monitor.result.session_id,
+                settings,
+                _reported_cost(run),
+            )
+        except sessions.SessionError as error:
+            # The decision stands. Only follow-ups are affected.
+            return replace(outcome, session_problem=error.code)
+        except Exception:
+            return replace(outcome, session_problem="SESSION_NOT_SAVED")
+        return outcome
+    finally:
+        cancel.committing = False
+
+
+# --- Follow-up turns ----------------------------------------------------------
+
+
+def _follow_up_prompt(context: ReviewContext, question: str | None) -> str:
+    if context.mode is TurnMode.QUESTION:
+        text = (question or "").strip()
+        if not text or len(text) > MAX_QUESTION_LENGTH:
+            raise ValueError(f"a question has 1 to {MAX_QUESTION_LENGTH} characters")
+        return question_prompt(context.claim_id, text)
+    if context.mode is TurnMode.REEVALUATION and question is None:
+        return reevaluation_prompt(context.claim_id)
+    raise ValueError("this context is not for this kind of follow-up")
+
+
+async def run_follow_up(
+    context: ReviewContext,
+    settings: ReviewSettings,
+    *,
+    question: str | None = None,
+    transport: Transport | None = None,
+    show: Callable[[str], object] = lambda _line: None,
+    cancel: CancelRequest | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> ReviewOutcome:
+    """One follow-up turn that resumes the claim's session. One query, no retry.
+
+    ``context.mode`` says which turn it is. A question writes no decision. A
+    reevaluation needs information the current decision was not made with, and
+    publishes only through the same verification and save gate as a review.
+
+    The claim's session moves to this turn only if it succeeds. A failed,
+    interrupted or withheld turn leaves the earlier session and decision as the
+    ones in use.
+
+    Raises sessions.SessionError or ConfigError before anything is started.
+    """
+    cancel = cancel or CancelRequest()
+    prompt = _follow_up_prompt(context, question)
+    preflight(context)
+    session = sessions.open_session(context.paths, context.claim_id, settings)
+    if context.expected_revision != session.revision:
+        raise sessions.SessionError(
+            "SESSION_MOVED", "the decision changed while the turn was prepared"
+        )
+    reevaluating = context.mode is TurnMode.REEVALUATION
+    if reevaluating and not session.claim_changed_since_decision:
+        raise sessions.SessionError(
+            "NOTHING_NEW",
+            "the current decision already reflects all recorded information",
+            "Record new information with /add before reevaluating.",
+        )
+    parent = session.record
+    hooks = ReviewHooks(context)
+    options = build_options(
+        settings, hooks, environ=environ, resume=parent.session_id
+    )
+    context.start_run()
+    if not hooks.record_event("resume_requested", context.mode.name):
+        raise ConfigError("the audit log cannot be written")
+    run = await _converse(
+        settings, hooks, options, prompt,
+        transport=transport, show=show, cancel=cancel,
+    )
+    status, details = run.classify(cancel.requested, needs_decision=reevaluating)
+
+    def failed(status: RunStatus, details: list[str]) -> ReviewOutcome:
+        if run.query_sent:
+            sessions.note_failed_turn(context.paths, parent, _reported_cost(run))
+        return ReviewOutcome(status, tuple(details), run.report, run.usage)
+
+    if status is not None:
+        return failed(status, details)
+
+    # Proof of a real resume, before the turn counts for anything: the new
+    # transcript carries this claim's history, and the old one was left alone.
+    try:
+        transcript = sessions.inspect_transcript(
+            context.paths, context.session_id, context.claim_id
+        )
+        unchanged = sessions.inspect_transcript(
+            context.paths, parent.session_id, context.claim_id
+        )
+        if unchanged != parent.transcript_sha256:
+            raise sessions.SessionError(
+                "TRANSCRIPT_CHANGED", "the resumed transcript was modified"
+            )
+    except sessions.SessionError as error:
+        hooks.record_event("resume_unproven", error.code)
+        return failed(RunStatus.UNVERIFIED, ["RESUME_NOT_PROVEN", error.code])
+
+    if cancel.requested:
+        return failed(RunStatus.CANCELLED, [])
+    cost = _reported_cost(run)
+    if not reevaluating:
+        return _finish_question(context, hooks, run, parent, transcript, cost, failed)
+
+    cancel.committing = True
+    try:
+        outcome = _publish(
+            context, settings, hooks, run, cancel,
+            before=lambda: sessions.require_head(context.paths, parent),
+        )
+        if not outcome.reviewed:
+            if run.query_sent:
+                sessions.note_failed_turn(context.paths, parent, cost)
+            return outcome
+        try:
+            sessions.commit_turn(
+                context.paths, parent, context.session_id, transcript,
+                "reevaluation", cost,
+                decision=sessions.published_digest(context.paths, context.claim_id),
+            )
+        except sessions.SessionError as error:
+            return replace(outcome, session_problem=error.code)
+        except Exception:
+            return replace(outcome, session_problem="SESSION_NOT_SAVED")
+        return outcome
+    finally:
+        cancel.committing = False
+
+
+def _finish_question(
+    context: ReviewContext,
+    hooks: ReviewHooks,
+    run: _Conversation,
+    parent: sessions.SessionRecord,
+    transcript: str,
+    cost: float | None,
+    failed: Callable[[RunStatus, list[str]], ReviewOutcome],
+) -> ReviewOutcome:
+    """Screen the answer, then remember the turn. Nothing is published."""
+    answer = run.monitor.result.result
+    if not isinstance(answer, str) or not answer.strip():
+        broken = ["NO_ANSWER"]
+    else:
+        try:
+            broken = check_hard_stops(
+                context.load_claim(), load_records(context.paths), answer
+            )
+        except Exception:  # an answer that cannot be checked is not shown
+            broken = ["ANSWER_NOT_CHECKED"]
+    if broken:
+        # Rule codes and fixed texts only; they never quote the answer.
+        hooks.record_event("answer_withheld")
+        return failed(RunStatus.ANSWER_WITHHELD, broken)
+    if not hooks.record_event("answered"):
+        return failed(RunStatus.UNVERIFIED, ["AUDIT_FAILED"])
+    try:
+        sessions.commit_turn(
+            context.paths, parent, context.session_id, transcript,
+            "informational", cost,
+        )
+    except sessions.SessionError as error:
+        return failed(RunStatus.UNVERIFIED, [error.code])
+    return ReviewOutcome(RunStatus.ANSWERED, (), run.report, run.usage, answer=answer)

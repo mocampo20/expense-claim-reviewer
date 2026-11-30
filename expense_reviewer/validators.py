@@ -75,10 +75,6 @@ _INJECTION_PATTERNS = (
 )
 
 
-def _claim_texts(claim: Claim) -> tuple[str, ...]:
-    return (claim.description, claim.vendor, claim.category, claim.pre_approval or "")
-
-
 def _flatten(text: str) -> str:
     """One line of normalized text, so spacing and line breaks hide nothing."""
     normalized = unicodedata.normalize("NFKC", text).replace("’", "'")
@@ -89,7 +85,7 @@ def check_injection(claim: Claim, facts: Facts) -> list[str]:
     """A known injection wording forces the ``injection_attempt`` flag."""
     found = any(
         _search(pattern, _flatten(text))
-        for text in _claim_texts(claim)
+        for text in claim.stated_texts
         for pattern in _INJECTION_PATTERNS
     )
     if found and facts.injection_quote is None:
@@ -107,7 +103,7 @@ def check_tripwires(claim: Claim, facts: Facts) -> tuple[list[str], list[str]]:
     reflect needs a tripwire note that quotes it; an explained hit is only a
     warning. Tripwires never decide a claim.
     """
-    texts = [_flatten(text) for text in _claim_texts(claim)]
+    texts = [_flatten(text) for text in claim.stated_texts]
     kinds = {item.kind for item in facts.items}
     if any(
         isinstance(item, MealItem) and item.details.alcohol == "not_itemised"
@@ -300,7 +296,13 @@ def _mentions_other_employee(claim: Claim, records: Records, text: str) -> bool:
     if re.search(r"(?<![A-Za-z0-9-])E-[0-9]+\b", text, re.I):
         return True
     # Only pre-approvals the employee wrote in this claim may be repeated (B6).
-    supplied = " ".join((claim.pre_approval or "", claim.description))
+    supplied = " ".join(
+        (
+            claim.pre_approval or "",
+            claim.description,
+            *(entry.text for entry in claim.supplements),
+        )
+    )
     allowed = _id_tokens("PA", supplied) | {normalize_reference(supplied)}
     if _id_tokens("PA", text) - allowed:
         return True

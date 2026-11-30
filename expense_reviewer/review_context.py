@@ -70,6 +70,14 @@ def payload_digest(payload: object) -> str:
     return text_digest(json.dumps(payload, sort_keys=True, ensure_ascii=False))
 
 
+class TurnMode(Enum):
+    """What one query may do. The host chooses it; the model cannot change it."""
+
+    REVIEW = "review"
+    QUESTION = "question"  # a follow-up that only explains: nothing is written
+    REEVALUATION = "reevaluation"  # a follow-up that may publish a new revision
+
+
 class EvidenceSource(Enum):
     IN_PROCESS_HANDLER = "in_process_handler"
     EXTERNAL_RESULT = "external_result"
@@ -181,8 +189,10 @@ class ReviewContext:
         session_id: str,
         expected_revision: int,
         clock: Callable[[], datetime] = _utc_now,
+        mode: TurnMode = TurnMode.REVIEW,
     ) -> None:
         self._paths = paths
+        self._mode = mode
         self._claim_id = claim_id
         self._employee = employee
         self._session_id = session_id
@@ -203,6 +213,7 @@ class ReviewContext:
         *,
         session_id: str | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        mode: TurnMode = TurnMode.REVIEW,
     ) -> "ReviewContext":
         """Bind to a stored claim and capture the decision revision now.
 
@@ -219,6 +230,7 @@ class ReviewContext:
             session_id or str(uuid.uuid4()),
             revision,
             clock,
+            mode,
         )
 
     def start_run(self) -> None:
@@ -244,6 +256,23 @@ class ReviewContext:
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    @property
+    def mode(self) -> TurnMode:
+        return self._mode
+
+    @property
+    def writes_allowed(self) -> bool:
+        """Whether this query may evaluate and save."""
+        return self._mode is not TurnMode.QUESTION
+
+    def require_writes_allowed(self) -> None:
+        if not self.writes_allowed:
+            raise ToolFailure(
+                "QUESTION_TURN",
+                "this turn only answers a question: nothing can be evaluated or saved",
+                "Use get_saved_decision and answer the question.",
+            )
 
     @property
     def expected_revision(self) -> int:
@@ -374,7 +403,8 @@ class ReviewContext:
     def publish(self, verification: RunVerification) -> SavedDecision:
         """Host only: write the pending decision of this verified run, once."""
         if (
-            self._pending is None
+            not self.writes_allowed
+            or self._pending is None
             or self._published is not None
             or getattr(verification, "session_id", None) != self._session_id
         ):

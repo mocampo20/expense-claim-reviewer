@@ -222,9 +222,18 @@ class SaveGate:
             raise GateError(
                 "REVISION_CONFLICT", [f"{claim_id}: the saved decision has changed"]
             )
+        supplements = claim.supplements
+        supplement_warnings = ()
+        if supplements:
+            supplement_warnings = (
+                "unverified statements added by a chat user after intake were "
+                f"available ({', '.join(e.id for e in supplements)}); they do not "
+                "prove a receipt, an approval or any other fact",
+            )
         warnings = (
             *authoritative.review_warnings,
             *tripwire_warnings,
+            *supplement_warnings,
             *host_warnings,
         )
         record = {
@@ -232,6 +241,8 @@ class SaveGate:
             "facts": parsed.model_dump(mode="json"),
             "reviewer_warnings": list(warnings),
         }
+        if supplements:
+            record["supplements"] = [e.model_dump() for e in supplements]
         return ValidatedDecision(
             claim_id=claim.id,
             expected_revision=expected_revision,

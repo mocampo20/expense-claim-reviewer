@@ -42,6 +42,8 @@ EXIT_LIMIT = 7
 EXIT_TIMEOUT = 8
 EXIT_SDK = 9
 EXIT_NOT_PUBLISHED = 10
+EXIT_WITHHELD = 11
+EXIT_SESSION = 12  # no session may be resumed, or it could not be saved
 EXIT_CANCELLED = 130
 
 EXIT_CODES = {
@@ -53,6 +55,8 @@ EXIT_CODES = {
     RunStatus.SDK_ERROR: EXIT_SDK,
     RunStatus.NOT_PUBLISHED: EXIT_NOT_PUBLISHED,
     RunStatus.CANCELLED: EXIT_CANCELLED,
+    RunStatus.ANSWERED: EXIT_OK,
+    RunStatus.ANSWER_WITHHELD: EXIT_WITHHELD,
 }
 
 # Replaced in tests so that no test can start the Claude CLI.
@@ -68,7 +72,7 @@ def _status_line(paths: Paths, claim_id: str) -> str:
 
 
 @contextlib.contextmanager
-def _ctrl_c(cancel: CancelRequest) -> Iterator[None]:
+def ctrl_c(cancel: CancelRequest) -> Iterator[None]:
     """First Ctrl+C cancels the run cleanly; a second one forces an exit."""
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -123,7 +127,7 @@ def _check(context: ReviewContext, settings: ReviewSettings) -> int:
     return EXIT_OK
 
 
-def _print_usage(outcome: ReviewOutcome) -> None:
+def print_usage(outcome: ReviewOutcome) -> None:
     print("\nExecution metadata, as reported by the SDK:")
     usage = outcome.usage
     if usage is None:
@@ -150,7 +154,7 @@ def _print_usage(outcome: ReviewOutcome) -> None:
         print("  Token counts:   not reported")
 
 
-def _print_decision(paths: Paths, claim_id: str, outcome: ReviewOutcome) -> int:
+def print_decision(paths: Paths, claim_id: str, outcome: ReviewOutcome) -> int:
     try:
         current = DecisionStore(paths).load_current(claim_id)
         revision, decision, _ = current
@@ -194,6 +198,14 @@ def _print_failure(paths: Paths, claim_id: str, outcome: ReviewOutcome) -> None:
     print("Nothing was retried.")
 
 
+def _print_session(claim_id: str, outcome: ReviewOutcome) -> None:
+    if outcome.session_problem is None:
+        print("\nFollow-up session saved. To ask about this decision (live):")
+        print(f"  python -m expense_reviewer chat {claim_id}")
+    else:  # the decision stands; only follow-ups are affected
+        print(f"\nFollow-ups are NOT available: {outcome.session_problem}.")
+
+
 def review(paths: Paths, claim_id: str, *, check: bool) -> int:
     # Everything up to run_review happens before the SDK is started.
     try:
@@ -225,7 +237,7 @@ def review(paths: Paths, claim_id: str, *, check: bool) -> int:
         _print_settings(context, settings)
         print("\nTool trace (as reported by the SDK; verified after the run):")
         cancel = CancelRequest()
-        with _ctrl_c(cancel):
+        with ctrl_c(cancel):
             outcome = asyncio.run(
                 run_review(
                     context,
@@ -248,9 +260,10 @@ def review(paths: Paths, claim_id: str, *, check: bool) -> int:
         return EXIT_FAILURE
 
     if outcome.reviewed:
-        code = _print_decision(paths, claim_id, outcome)
+        code = print_decision(paths, claim_id, outcome)
+        _print_session(claim_id, outcome)
     else:
         _print_failure(paths, claim_id, outcome)
         code = EXIT_CODES[outcome.status]
-    _print_usage(outcome)
+    print_usage(outcome)
     return code

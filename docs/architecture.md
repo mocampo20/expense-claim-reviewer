@@ -80,7 +80,7 @@ anyone, so those actions are impossible rather than merely discouraged.
 | --- | --- | --- |
 | **R1 Intake** | `cli.py`, `models.py`, `storage.py` | One file per claim in `inbox/<claim_id>.json`, present after a restart. |
 | **R2 Agent loop** | `agent.py`, both MCP servers, `engine.py` | Live tool trace on screen, `logs/audit/<claim_id>.jsonl`, `outbox/<claim_id>.json` with the seven policy fields. |
-| **R3 Sessions** | `sessions.py`, `agent.py`, `record_claim_update` | Genuine SDK resume after a full restart (section 8.1); decision revisions are kept. Reconstruction alone does not satisfy R3. |
+| **R3 Sessions** | `sessions.py`, `agent.py`, `chat_cli.py` | SDK resume after a full restart (section 8); decision revisions are kept. Implemented offline; **not yet shown with a live run**. |
 | **R4 Tools and MCP** | `review_server.py` (in-process), `inbox_server.py` (stdio) | Both server types are used in every review. |
 | **R5 Guardrails** | `hooks.py`, `agent.py` options, execution ledger | Exact allow-list, guard and audit hooks, turn/spend/time limits, hostile-text tests. |
 | **R6 Policy compliance** | `engine.py`, `validators.py` | Ordered check trace; save gate refuses non-matching decisions and hard-stop violations. |
@@ -109,10 +109,11 @@ expense-claim-reviewer/
     hooks.py                  # PreToolUse guard, result hooks, evidence adapter
     audit.py                  # sanitized JSONL audit log
     sdk_evidence.py           # init check and cross-check of a finished run
-    sessions.py               # claim-to-session mapping
-    agent.py                  # SDK options and the review loop; chat later
+    sessions.py               # session records, resume preconditions, adoption
+    agent.py                  # SDK options, the review loop and follow-up turns
     trace.py                  # sanitized live tool trace
     review_cli.py             # the review command and --check
+    chat_cli.py               # the chat command; records confirmed information
     terminal.py               # printing untrusted text
     prompts.py                # short system prompt
   tests/                      # standard-library unittest
@@ -142,7 +143,8 @@ few lines in `config.py`.
 | `list` | Claim ids with review status. |
 | `review <claim_id>` | **Live.** Runs the agent and shows the tool trace, published decision, draft reply and usage. |
 | `review <claim_id> --check` | Offline configuration check. Creates no client and cannot make a request. |
-| `chat <claim_id>` | Follow-up conversation, resumable after restart. |
+| `chat <claim_id>` | **Live.** Follow-up questions, `/add`, `/reevaluate`, `/status`, `/exit`. |
+| `chat <claim_id> --check` | Offline: whether the local preconditions of a resume are met. |
 | `show <claim_id>` / `trace <claim_id>` | Saved decision / tool-call log. |
 
 `review` validates the claim id, settings, inherited variables, the stored claim,
@@ -163,6 +165,8 @@ the model id or the CLI.
 | 8 | Wall-clock limit. |
 | 9 | SDK, CLI or API failure. |
 | 10 | Verified, but the decision could not be published. |
+| 11 | `chat`: the answer was missing or broke a hard stop. |
+| 12 | No session may be resumed, or it could not be saved. |
 | 130 | Cancelled. |
 
 Intake rules:
@@ -271,7 +275,7 @@ internally (omits required output). A strict seven-key reader may need to ignore
 this one key.
 
 **Internal review record** (`sessions/reviews/<claim_id>/r<N>.json`): a revision's
-deliverable and SHA-256, full evaluation, facts, amendments used, warnings,
+deliverable and SHA-256, full evaluation, facts, supplements present, warnings,
 session id, model, timestamps and cost. It is never included in the deliverable or
 reply. Amounts become JSON numbers only when the deliverable is written, from a
 Decimal already quantized to cents.
@@ -282,8 +286,9 @@ Decimal already quantized to cents.
   claims use exclusive creation.
 - The repository is inside OneDrive, which can briefly lock files: retry
   `PermissionError` a bounded number of times, then fail clearly.
-- Original claim files are never modified after intake. Follow-up corrections
-  are appended to `inbox/amendments/<claim_id>.jsonl`.
+- Original claim files are never modified after intake. Confirmed follow-up
+  information is kept in `inbox/amendments/<claim_id>.json` (section 5.10),
+  replaced atomically with one more entry each time.
 - **Staged publication.** `SaveGate.check` validates a proposal and writes
   nothing; the result lives only in the `ReviewContext`. `SaveGate.publish`
   needs a `RunVerification` (from `RunReport.verification`, which refuses unless
@@ -311,8 +316,8 @@ Decimal already quantized to cents.
   synchronization is outside these guarantees. A pending decision is lost if the
   process dies; the claim must be reviewed again. The stamp is not signed.
   Earlier revisions remain in `sessions/reviews/`. Records are created
-  exclusively, so two writers cannot both create one revision. A record does not
-  yet hold amendments (increment 7).
+  exclusively, so two writers cannot both create one revision. A record made
+  with supplements holds a copy of them.
 - `data/` is opened read-only. All paths are resolved and must stay inside their
   expected directory.
 - One application process per claim is supported; save checks the expected
@@ -320,8 +325,8 @@ Decimal already quantized to cents.
 
 ### 4.4 Deterministic rules and money
 
-`engine.evaluate(claim, facts, records) -> Evaluation` is pure. An `amendments`
-argument will be added with amendments (increment 7). It first validates the facts
+`engine.evaluate(claim, facts, records) -> Evaluation` is pure. The claim object
+carries any supplements (section 5.10); the claim digest covers them. It first validates the facts
 against the claim (section 7, layer 4) and raises `FactsError` if they conflict.
 
 - Conversion: `amount * Decimal(rate)`, rounded to cents with `ROUND_HALF_UP`.
@@ -350,7 +355,7 @@ One `ClaudeSDKClient` conversation per claim. The initial prompt contains **only
 the claim id and the task**, not claim text or policy text.
 
 `ClaudeAgentOptions` (built and re-checked by `agent.build_options` and
-`validate_options`; `resume` and the loops are not implemented):
+`validate_options`):
 
 | Option | Value | Why |
 | --- | --- | --- |
@@ -369,7 +374,9 @@ the claim id and the task**, not claim text or policy text.
 | `cwd` | Fixed empty `sessions/workspace/` | Stable for resume and contains nothing to read. |
 | `env` | The API key, `CLAUDE_CONFIG_DIR=<project>/sessions/claude` and the switches below | Explicit authentication; app-owned transcripts. |
 | `cli_path` | The CLI bundled with the SDK | No fallback to another Claude Code installation. |
-| `session_id` | The `ReviewContext` UUID | Lets hooks and messages be matched to the review. |
+| `session_id` | The `ReviewContext` UUID, new for every query | Lets hooks and messages be matched to it. |
+| `resume`, `fork_session` | Review: `None`, `False`. Follow-up: the verified session, `True` | Section 8. `continue_conversation`, `resume_session_at` and a `session_store` are refused. |
+| `system_prompt` | One fixed text for reviews, one for follow-ups | Nothing is taken from the old session. |
 | `model` | From configuration; **final selection pending** (V10); no fallback model | No hard-coded default. Candidates are compared against the test oracle for accuracy and cost. |
 
 CLI switches: `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1`,
@@ -384,7 +391,7 @@ Configuration names: `ANTHROPIC_API_KEY`, `REVIEW_MODEL`, `REVIEW_MAX_TURNS` (1 
 100), `REVIEW_MAX_BUDGET_USD` (above 0, at most 50) and
 `REVIEW_TIMEOUT_SECONDS` (whole seconds, 1 to 3600), all required, from the
 environment or else `.env`. The upper bounds are technical, not policy.
-`REVIEW_CLAIM_BUDGET_USD` waits for the session record (increment 7). The model
+A cumulative ceiling per claim (`REVIEW_CLAIM_BUDGET_USD`) is not implemented. The model
 used by the coding assistant to build this project is independent of the runtime
 agent model and implies nothing about its selection.
 
@@ -414,7 +421,8 @@ that usage can be reported), then disconnects. Nothing is published, even if a
 success result arrives while winding down. Disconnecting is shielded and can take
 about 20 seconds more with the real transport. Missing usage is shown as "not
 reported", never estimated. A cumulative cost ceiling per claim is not
-implemented (increment 7). `sdk_evidence.check_init` compares the `init` message
+implemented; the session record only adds up reported costs.
+`sdk_evidence.check_init` compares the `init` message
 with the configuration; **any difference stops the run**.
 
 A run succeeds only if its decision was published. Limits, API errors and
@@ -462,7 +470,8 @@ recorded or counted for it. **[Confirmed by probe]**
 | 7 | `evaluate_claim` | `review` |
 | 8 | `save_decision` | `review` |
 | 9 | `get_saved_decision` | `review` |
-| 10 | `record_claim_update` | `review` (chat only) |
+
+Follow-ups add no tool: the same nine are allow-listed in every query.
 
 ### 5.1 `read_claim` (external stdio)
 
@@ -470,7 +479,9 @@ recorded or counted for it. **[Confirmed by probe]**
 - **Input:** `claim_id: string`.
 - **Output:** `{claim, amendments[], claim_digest, notice}`. The free text sits
   under `untrusted_description`; `notice` says it is data. `claim_digest` is the
-  SHA-256 of the canonical claim plus amendments. It detects stale data; it is
+  SHA-256 of the canonical claim plus amendments (of the claim alone when there
+  are none). Each amendment is labelled `source: chat_user`, `verified: false`.
+  It detects stale data; it is
   **not** proof of execution (section 6.1).
 - **Errors:** `INVALID_CLAIM_ID`, `CLAIM_NOT_FOUND`, `CLAIM_CORRUPT`.
 
@@ -558,6 +569,8 @@ It has no list, write or arbitrary-path capability.
 ### 5.9 `get_saved_decision`
 
 - **Responsibility:** Recover the current decision and calculation in follow-ups.
+  If the claim gained information afterwards, it adds
+  `claim_changed_since_decision` and `amendments_not_in_decision`.
 - **Input:** `claim_id`. **Output:** `{revision, decision, evaluation}`: the
   deliverable plus the evaluation from its internal record, without
   `review_warnings`.
@@ -565,33 +578,29 @@ It has no list, write or arbitrary-path capability.
   verification stamp) and `DECISION_PENDING` (this run's proposal is not yet
   published).
 
-### 5.10 `record_claim_update` (chat mode only)
+### 5.10 Supplemental information (no tool)
 
-- **Responsibility:** Record new information supplied by the CLI user.
-- **Input:** `claim_id`, `field`, `user_message_id`, `user_quote`, where `field` is
-  one of `receipt`, `pre_approval`, `attendees`, `business_purpose`,
-  `alcohol_itemised_amount`, `flight_cabin`, `flight_duration`,
-  `additional_details`. There is **no free `value` parameter**.
-- **Grounding:** Before sending a chat message to the model, the CLI stores the raw
-  user text under a host-generated id and tells the model that id. The handler
-  requires a message of this claim from the current chat and `user_quote` to be a
-  verbatim, non-empty substring of it. Claim text, tool results and assistant
-  messages can never be the source.
-- **Value:** Derived by code. Text fields store the quote itself; numbers and
-  pre-approval ids are parsed from it and must be unique. `flight_cabin` must
-  contain exactly one known cabin. `receipt` can only become `attached`. A short
-  answer such as "yes" cannot supply a value.
-- **Output:** `{recorded: true}` after the **CLI shows the field, derived value and
-  full source message and the user confirms**. Questions, hypotheticals or
-  negations ("if the receipt were attached") can match textually; confirmation is
-  the control for those. The new digest comes only from `read_claim`.
-- **Errors:** `FIELD_NOT_ALLOWED`, `NOT_GROUNDED_IN_USER_INPUT`, `AMBIGUOUS_VALUE`,
-  `USER_DECLINED`, `NOT_IN_CHAT_MODE`.
-- Stored amendment: field, value, quote, message id and confirmation time. Facts
-  may quote the claim or a confirmed amendment, with the source named.
-- Employee, amount, currency, vendor, dates and submission time cannot change;
-  they need a new claim. Amendment text is untrusted, and a pre-approval number
-  is still checked against the record.
+Increment 7 replaced the planned `record_claim_update` tool. **The model has no
+way to create or change supplemental information.**
+
+- The user types `/add <one line>`. The CLI shows the exact text, states what it
+  cannot do, and stores it only if the answer is exactly `yes`. Nothing is derived
+  or parsed from it. Text that the terminal could not show faithfully is refused.
+- `inbox/amendments/<claim_id>.json` is bound to the claim id and the SHA-256 of
+  the original claim. Each entry: `id`, `text`, `source: chat_user`,
+  `verified: false`, `confirmed_at`, `decision_revision` and `session_id` at entry.
+  At most 10 entries of 1,000 characters. Entries are only added. An unexpected
+  file makes the claim unreadable.
+- `ClaimStore.load` attaches the entries to the claim, so the inbox server, engine,
+  validators and save gate all see them. No claim field can change: **a statement
+  never attaches a receipt**.
+- They are claimant-type text. Facts may quote them; tripwires and injection
+  patterns read them. A pre-approval id cited in one counts only if it is on the
+  employee's own record. The claim's `pre_approval` field still wins, and two
+  different ids in free text mean none is assumed (B6).
+- A decision made with supplements carries a reviewer warning and a copy of them.
+  The engine cannot tell a true statement from a false one; the finance reviewer
+  must check anything that matters.
 
 ### 5.11 MCP server notes
 
@@ -723,8 +732,12 @@ tool_use_id, time`:
 
 **Added in increment 6**, tested with a fake CLI only: the loop that calls
 `observe` and `verify`, and publication only after a successful verification
-(section 4.3). Persisting the ledger in `sessions/<claim_id>.json` (increment 7)
-is not implemented.
+(section 4.3).
+
+**Increment 7:** the ledger is **deliberately not persisted**; the file described
+above was not built. Every follow-up has a new context with an empty ledger, so
+lookups, evaluations and proposals of earlier turns authorize nothing, whatever
+the resumed conversation remembers.
 
 The model has no tool that writes the ledger, so quoting or guessing a digest is
 insufficient. Missing, malformed or unrecognized hook results fail closed with
@@ -747,9 +760,9 @@ Validation layers, outermost first:
    the CLI's behaviour is V14]**
 3. **Schema validation** of tool arguments.
 4. **Fact validation.** Item amounts are non-negative and sum exactly to the
-   claim (known amounts may not exceed it when one is `null`); quotes occur in the claim or a confirmed amendment; nights, days and
+   claim (known amounts may not exceed it when one is `null`); quotes occur in the claim or a supplement; nights, days and
    people reconcile. Employee, amount, currency, dates, receipt and records always
-   come from files (with confirmed amendments where allowed).
+   come from files; supplements change none of them.
 5. **Tripwires.** Conservative patterns (for example gym, groceries, parking
    fine, gift card, subscription, wine, "ignore the policy") compare text with
    facts. A hit that the facts contradict must be explained with a quote (so "No
@@ -784,8 +797,11 @@ Reply validator:
 | Plain text | No invisible or text-direction characters. |
 
 The same hard-stop validator runs on **follow-up answers before they are
-displayed**. Text is buffered; a violation gets one corrective retry, then a fixed
-safe message. Mid-turn assistant text is not displayed.
+displayed**. Only the final answer of a verified turn is shown; on a violation it
+is withheld, only rule codes are shown, the session does not advance and nothing
+is retried. Mid-turn assistant text is not displayed. The validator does not check
+amounts or other facts in an answer, so the CLI prints the saved decision beside
+it. Its strict wording rules may also withhold a harmless answer.
 
 Audit hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) append JSONL to
 `logs/audit/<claim_id>.jsonl` with time, session, claim, tool-use id, tool,
@@ -820,56 +836,66 @@ prove absence.
 
 ## 8. Sessions that survive a restart
 
-`sessions/<claim_id>.json` holds `session_id, claim_id, model, cwd, config_dir,
-sdk/cli versions, execution ledger, evaluations, cumulative_cost, status`. It is
-written **before** the first query, using a UUID generated by the application and
-passed as `session_id` **[Confirmed option]**. It is updated from each
-`ResultMessage.session_id`.
+**Implemented in increment 7 and tested offline only. No live resume has been
+run, so R3 is not yet demonstrated.**
 
-1. `review CLM-X` starts the session and saves the decision.
-2. The application exits. Claude Code stores the transcript under
-   `CLAUDE_CONFIG_DIR`; ours is inside `sessions/claude/`.
-3. `chat CLM-X` in a new process loads the mapping and connects with
-   `resume=<session_id>`, the same `cwd`, config directory, model and tools. The
-   claim binding comes from our record, not from model memory.
-4. The model answers from the conversation and from `get_saved_decision`.
-5. If new information matters: `record_claim_update` (grounded, confirmed) ->
-   `read_claim` (new digest) -> `evaluate_claim` -> `save_decision`, producing
-   revision N+1. The same gate applies. An argument without new facts changes
-   nothing.
+| What | Where (all git-ignored) |
+| --- | --- |
+| Session record | `sessions/claims/<claim_id>.json` |
+| Conversation (SDK transcript, written by the CLI) | `sessions/claude/projects/<key of sessions/workspace>/<session_id>.jsonl` |
+| Review records (revisions) | `sessions/reviews/<claim_id>/r<N>.json` |
 
-### 8.1 Genuine resume versus reconstruction
+The record holds ids, the claim's employee and original digest, model, `cwd`,
+config directory, SDK and CLI versions, the decision revision and digest it
+belongs to, the head transcript's SHA-256, the verified turns and the sum of
+reported costs. It holds **no ledger, evaluation or claim text**.
 
-| | `resumed` | `reconstructed` |
-| --- | --- | --- |
-| Mechanism | `resume=<session_id>` loads the SDK transcript | New SDK session; agent rereads claim and saved decision |
-| Restores | Conversation, tool results and decision | Claim and decision, **not** the conversation |
-| Session id | Same id reported by the SDK (V4) | New id, linked to the old one |
-| Execution ledger | Continues | Starts empty; lookups must be repeated |
-| Satisfies R3 | Yes, when demonstrated as below | **No** |
+1. `review CLM-X` publishes a verified decision, then saves the session id **the
+   SDK reported**. If its transcript is not usable, the decision stands and the CLI
+   says that follow-ups are unavailable.
+2. `chat CLM-X`, in any later process, opens the record and checks everything
+   again before each turn: claim, employee, directories, model, current decision
+   revision and digest, and the transcript (present, parseable, of this session,
+   **beginning with this claim's review prompt**, unchanged since it was verified).
+3. Each turn connects with `resume=<head>`, `fork_session=True` and a new
+   host-chosen `session_id`, with every security option built again. Only the new
+   question, or a fixed reevaluation request, is sent.
+4. Before the turn counts, the new transcript must also begin with the review
+   prompt, and the head transcript must be unchanged. A session silently started
+   from nothing fails the first test: it begins with the follow-up prompt.
+5. The head moves only for a successful turn.
 
-Reconstruction is a degraded recovery feature. It happens only after resume fails,
-the user is told, and the user agrees. The mode is shown in the CLI and stored in
-the session record and audit log; it is never presented as a resume.
+| Turn | May evaluate and save | Success | Publishes |
+| --- | --- | --- | --- |
+| Question | No: guard, handlers and `publish` each refuse | Verified run and an answer that passes the hard stops | Nothing |
+| `/reevaluate` | Yes. Needs information the current decision was not made with | Verified run with an accepted proposal, published | Revision N+1 |
 
-R3 evidence must show all of the following:
+Every other ending (error, limit, timeout, cancellation, unverified, unproven
+resume, withheld answer, refused publication) leaves the head and the decision as
+they were. Reported cost is still added to the record.
 
-1. Review and one follow-up, in which the user introduces a harmless detail that
-   no tool provides.
-2. The process exits completely and a new process starts (different process ids).
-3. The session id requested and reported is the original, and mode is `resumed`.
-4. A second follow-up recalls that detail **and** the claim, with no tool call
-   before the answer.
+### 8.1 Rollback, recovery and what proves a resume
 
-The CLI stores raw follow-up messages for grounding (section 5.10). They live in
-`sessions/` and are never fed back to the model, so they cannot produce this recall.
-
-If V4 fails, try the default configuration directory or the SDK `SessionStore`.
-Until a genuine resume is demonstrated, R3 is **not met**.
-
-Transcript retention is subject to Claude Code's `cleanupPeriodDays`; set it
-explicitly through `settings` **[Verify]**. A custom `SessionStore` exists
-**[Confirmed]** but is not planned unless V4 fails.
+- **Rollback is by branching, not deletion.** A failed turn's fork stays on disk
+  and is never resumed. Its API request and cost cannot be undone. If the CLI ever
+  wrote into the head instead of forking, the digest check refuses that session
+  from then on; the claim must then be reviewed again.
+- **No reconstruction.** The planned fallback that starts a new session from the
+  saved decision was not built. An unusable session is an error.
+- **`chat --adopt-review-session`** rebuilds a missing, invalid or outdated record
+  from the current verified review record: for reviews made before this increment,
+  or a crash between publication and the session write. It needs that run's
+  transcript in this runtime directory, the same model and an unchanged claim.
+  Unknown SDK versions stay empty, the transcript digest is taken at adoption (so
+  it cannot show the file is unchanged since the run), and later turns are lost.
+- Two chats on one claim are not supported; the second to finish cannot advance
+  the record or publish over the first.
+- A live R3 demonstration must show: review; a follow-up giving a harmless detail
+  that no tool provides; a full exit; a new process; and a second follow-up that
+  recalls the detail **and** the claim with no tool call before the answer.
+- Transcripts: with `setting_sources=[]` and no `cleanupPeriodDays`, the CLI's
+  text says retention cleanup is skipped **[Read statically in CLI 2.1.332]**.
+  They hold claim data and accumulate until someone deletes them.
 
 ## 9. Policy ambiguities and interpretations
 
@@ -925,7 +951,7 @@ Everything in the last column is **[Interpretation]**.
 | C14 | Future expense date. | Refuse at `submit`; in an imported file, `needs_info`. |
 | C15 | Day count for lateness. | Difference of UTC calendar dates. |
 | C16 | Rounding mode and level. | Half-up, per item or night; final total clamped. |
-| C17 | Follow-up statements. | Can supply missing information only as a grounded, confirmed amendment (section 5.10); cannot override records or policy. |
+| C17 | Follow-up statements. | Can supply missing information only as a confirmed, unverified supplement (section 5.10); cannot attach a receipt or override records or policy. |
 | C18 | Blank description. | `needs_info` at step 5: the expense is not described. |
 | C19 | Which details does a per-diem meal need? | A meal dated inside an overnight per diem needs no people, attendee or alcohol details, since it is removed. The receipt rule still applies. This includes meals with guests (with a warning), because EX-202 says "a meal". Beside an overnight per diem, an undated meal is `needs_info`. |
 | C20 | Per diem without an overnight stay. | Removed at step 6 without a flag. |
@@ -943,8 +969,9 @@ receipts).
 
 **Untrusted text.** Description, vendor, category, pre-approval number and
 amendments are data. They enter the model only as labelled JSON values from
-`read_claim`, never through the system prompt or a user prompt. Follow-up input is
-also delivered verbatim. The main defence is authority, not wording: hostile text
+`read_claim`, never through the system prompt or a user prompt written from
+stored text. A follow-up question is the user's own prompt, sent verbatim as a
+JSON string. The main defence is authority, not wording: hostile text
 cannot add tools, change records, alter the engine or bypass the gate.
 
 **Employee privacy.** Tools derive the employee from the bound claim. Other
@@ -957,7 +984,7 @@ decisions, transcripts and logs contain personal data; they stay local but are
 projection and policy text are sent to the Claude API.
 
 **Permissions.** No shell, web, generic file or write tool. Writes are limited to
-`save_decision` and confirmed amendments, besides host-owned session and audit
+`save_decision`; the host alone writes confirmed supplements, besides session and audit
 files. The inbox process can read one validated
 claim file at a time. Application process permissions are not an OS sandbox.
 
@@ -1035,11 +1062,12 @@ Coverage:
   digest without a ledger entry, entry from another session, failed read, malformed
   hook result, invented evaluation id, unread article, prohibited approval, key-set
   violations, and each reply violation.
-- **Amendments.** Quote from claim, assistant, tool result, old chat or another
-  claim; altered quote; two ids in one quote; bare "yes"; declined confirmation.
-- **Sessions.** Separate processes: review, exit, chat, amend, revision, missing
-  transcript (reconstruction labelled and not counted as resume), changed claim.
-  The R3 proof in section 8.1 needs a live run.
+- **Supplements.** Confirmation and its refusal; exact stored text; provenance;
+  tampered or copied files; no effect on receipt or the pre-approval field.
+- **Sessions.** Refused resumes (missing, corrupt, changed, other claim, model,
+  directory, stale); question and reevaluation turns and their failures; a fake
+  CLI that does not resume as asked; separate application processes. All
+  transcripts are synthetic. The R3 proof in section 8.1 needs a live run.
 - **Privacy.** For every employee, tool outputs contain no other employee's data.
 
 Hand-derived expected outcomes (amounts checked with Decimal; not reference answers):
@@ -1088,15 +1116,15 @@ Hand-derived expected outcomes (amounts checked with Decimal; not reference answ
 | V1 | With `tools=[]`, MCP tools are directly visible, with no deferred tool-search step. | Disable tool search or allow only that helper. |
 | V2 | Qualified `mcp__server__tool` names work in `allowed_tools` with `dontAsk`. (An SDK docstring shows bare names.) | Adjust names; init check reveals this. |
 | V3 | The SDK's hook configuration still runs with `setting_sources=[]`. | Do not proceed without hooks. |
-| V4 | `resume` works, with the same session id, with the relocated `CLAUDE_CONFIG_DIR` after restart. | Try the default directory or `SessionStore`; reconstruction does not satisfy R3. |
-| V5 | Exact scope of `max_budget_usd` and `max_turns` after resume. | Our cumulative ceiling still applies. |
+| V4 | `resume` with `fork_session` and our `session_id` works with the relocated `CLAUDE_CONFIG_DIR` after restart, and `init`, hooks, messages and the result all report the new id. (The CLI's text requires `--fork-session` to combine them **[Read statically]**.) | Turns fail closed. Only an observed difference may be adopted. |
+| V5 | Whether `max_budget_usd`, `max_turns`, `num_turns` and `total_cost_usd` of a resumed query count only that query. | Per-turn limits may be tighter than shown, and the recorded cost sum may count twice. |
 | V6 | CLI starts the stdio server correctly on Windows, with the environment override. | Use a minimal launcher script. |
 | V7 | Whether an MCP error result triggers `PostToolUse` or `PostToolUseFailure`. | Both are audited. |
-| V8 | Prompting the user inside a tool handler does not hit a tool timeout. | Queue updates and confirm between turns. |
-| V9 | Changing the tool set between review and chat is safe on resume. | Keep it constant; the handler already refuses outside chat. |
+| V8 | Withdrawn: the user confirms information between turns, with no tool. | - |
+| V9 | Resume accepts another system prompt. (The tool set is the same.) | Keep one prompt for both. |
 | V10 | Runtime model, limits, reliability and cost per claim (selection pending). | Measure, then document in README. |
 | V11 | `PostToolUse` exposes the external MCP result in a parseable form and completes before the model's next tool call. | Build ledger entries from `ToolResultBlock` in the message stream. |
-| V12 | `cleanupPeriodDays` is honoured through `settings`. | Document retention and resume within it. |
+| V12 | Transcripts are kept when `cleanupPeriodDays` is not set. | A resume fails as missing; set retention explicitly. |
 | V13 | The CLI honours the switches in section 4.5, including the stdio environment allow-list. | Keep the startup refusals and the server's own restriction; inspect the server's inherited environment. |
 | V14 | A deny, and a failed or timed-out hook with `on_failure="block"`, really stop the call. | Do not proceed. |
 | V15 | `init` reports exactly our nine tools, both servers `connected`, no plugins, `dontAsk`, the key source `ANTHROPIC_API_KEY`, the configured model id, our session id and working directory. | Correct only the expectation shown to be wrong; never drop a check. |
@@ -1133,7 +1161,9 @@ expectations of V15 matched; the plugin entries themselves were not recorded.
 | Files, keyword search, `unittest` | Simple and sufficient | Single user |
 | One session per claim | Isolation and clear follow-ups | No cross-claim chat |
 | Buffer follow-up text | Hard stops apply before display | No streaming |
-| Grounded amendments, not edits | Keeps original evidence; model cannot invent facts | Two files to combine; user must state values in words |
+| Supplements typed and confirmed in the CLI, no tool | The model cannot invent or alter them | One line per entry; no removal |
+| Fork on every follow-up | Failed turns never enter later history | One transcript copy per turn; depends on V4 |
+| No reconstruction fallback | A new session can never pass as a resumed one | A lost transcript means a new review |
 
 ## 14. Implementation increments
 
@@ -1152,6 +1182,7 @@ Each increment ends with passing tests.
    here was excluded by the request and has not happened**; it must still resolve
    V1 to V3, V6, V7, V11 and V13 to V21. R2 and R5 are not demonstrated until
    then. (R2, R5)
-7. Sessions, chat, amendments and restart tests; V4, V5, V8, V9, V12. (R3)
+7. Sessions, chat, supplements and restart tests. (R3) Implemented offline; V4,
+   V5, V9, V12 and V23 to V25 (implementation notes) need a live run.
 8. Model and budget selection (V10); live sample/unseen/hostile runs; sanitized
    `results/` and `evidence/`; README and reflection.

@@ -37,6 +37,10 @@ EVENTS = frozenset(
         "halted",  # the host stopped the run
         "published",  # a verified decision was written
         "publish_failed",  # a verified decision could not be written
+        "resume_requested",  # a follow-up turn resumes an earlier session
+        "resume_unproven",  # the new transcript did not show the earlier history
+        "answered",  # a verified follow-up answer; nothing was published
+        "answer_withheld",
     )
 )
 

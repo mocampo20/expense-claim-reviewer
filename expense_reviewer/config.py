@@ -87,6 +87,16 @@ class Paths:
         return self.runtime_dir / "sessions" / "reviews"
 
     @property
+    def amendments(self) -> Path:
+        """Confirmed supplemental information, one file per claim."""
+        return self.inbox / "amendments"
+
+    @property
+    def session_records(self) -> Path:
+        """Which SDK session belongs to which claim, one file per claim."""
+        return self.runtime_dir / "sessions" / "claims"
+
+    @property
     def audit(self) -> Path:
         """Sanitized tool-call logs, one JSONL file per claim."""
         return self.runtime_dir / "logs" / "audit"
