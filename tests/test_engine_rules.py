@@ -630,5 +630,76 @@ class FactValidationTests(EngineTestCase):
                 self.assertEqual(caught.exception.code, "INVALID_FACTS")
 
 
+class SharedMealLimitTests(EngineTestCase):
+    """One meal split into items gets its per-person limit once (C24)."""
+
+    def run_meals(self, *entries, description="Expense", people=1):
+        """Each entry is (amount, quote, meal_date)."""
+        items = []
+        for amount, quote, day in entries:
+            entry = meal(amount, people, meal_date=day)
+            entry["quote"] = quote
+            items.append(entry)
+        return self.run_claim(*items, description=description)
+
+    def test_parts_of_one_meal_share_the_limit(self):
+        for day in (None, "2026-02-26"):
+            with self.subTest(day=day):
+                result = self.run_meals(
+                    ("75.00", "Expense", day), ("75.00", "Expense", day)
+                )
+                self.assert_outcome(result, "approve", "75.00", flags="over_limit")
+                self.assertIn("shared one limit", " ".join(result.review_warnings))
+
+    def test_unused_limit_carries_to_the_next_part(self):
+        result = self.run_meals(
+            ("100.00", "Expense", None), ("80.00", "Expense", None), people=2
+        )
+        self.assert_outcome(result, "approve", "150.00", flags="over_limit")
+        self.assertEqual(
+            [line.reimbursable_usd for line in result.calculation_lines],
+            [Decimal("100.00"), Decimal("50.00")],
+        )
+
+    def test_the_largest_people_count_sets_one_limit(self):
+        result = self.run_claim(meal("150.00", 3), meal("150.00", 2))
+        self.assert_outcome(result, "approve", "225.00", flags="over_limit")
+
+    def test_occasions_named_in_the_claim_are_separate_meals(self):
+        result = self.run_meals(
+            ("75.00", "Lunch", None), ("75.00", "dinner", None),
+            description="Lunch and dinner",
+        )
+        self.assert_outcome(result, "approve", "150.00")
+
+    def test_the_same_or_an_unnamed_occasion_is_one_meal(self):
+        for first, second in (("Dinner", "dinner"), ("Dinner", "dessert")):
+            with self.subTest(second=second):
+                result = self.run_meals(
+                    ("75.00", first, None), ("75.00", second, None),
+                    description="Dinner, then dinner dessert",
+                )
+                self.assert_outcome(result, "approve", "75.00", flags="over_limit")
+
+    def test_dates_written_in_the_claim_separate_meals(self):
+        for text in (
+            "Dinners on 25 and 26 February", "Dinners on February 25 and later",
+            "Dinners on the 25th and today", "Dinners on 2026-02-25 and today",
+        ):
+            with self.subTest(text=text):
+                result = self.run_meals(
+                    ("75.00", "Dinners", "2026-02-25"),
+                    ("75.00", "Dinners", "2026-02-26"), description=text,
+                )
+                self.assert_outcome(result, "approve", "150.00")
+
+    def test_a_date_the_claim_does_not_write_separates_nothing(self):
+        result = self.run_meals(
+            ("75.00", "Dinner", "2026-02-25"), ("75.00", "Dinner", "2026-02-26"),
+            description="Dinner for 25 dollars of starters",
+        )
+        self.assert_outcome(result, "approve", "75.00", flags="over_limit")
+
+
 if __name__ == "__main__":
     unittest.main()

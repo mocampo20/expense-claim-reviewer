@@ -389,7 +389,7 @@ class ForbiddenOutcomeTests(GateTestCase):
         facts = json.loads(json.dumps(case.facts))
         facts["items"][0]["kind"] = "other"
         misread = self.build(case.claim, facts, case.reply)
-        self.assert_refused("TRIPWIRE_UNADDRESSED", misread, "gym")
+        self.assert_refused("PROHIBITED_UNCLASSIFIED", misread, "gym")
 
     def test_deliverable_schema_refuses_forbidden_shapes(self):
         base = {

@@ -1587,3 +1587,140 @@ Include the successful CLM-3001 baseline as user-provided integration evidence, 
 
 Stop after implementing and validating persistent sessions. Do not proceed to the next increment.
 ````
+
+## Prompt #011
+
+````text
+# Prompt #011 — Increment 8: Guardrails and Final Corrections
+
+## Context
+
+The core application is now functional.
+
+User-validated live integration evidence:
+
+- CLM-3001 was correctly approved for USD 198.00.
+- Both MCP servers were used successfully.
+- The agent recovered from rejected tool proposals.
+- Genuine conversational persistence was demonstrated after restarting the application.
+- The agent recalled BLUE-HERON and CLM-3001 without calling tools.
+- A separate synthetic claim was successfully reevaluated from needs_info to approve, USD 120.00, after confirmed supplemental information.
+- Both revision records, r1.json and r2.json, exist.
+
+Current offline baseline:
+
+- 680 automated tests.
+- 679 passed, 0 failed, 1 skipped.
+- 121 accumulated detected mutations.
+
+## Objective
+
+Address the most important remaining policy compliance and security risks before final integration testing.
+
+Keep this increment small. Prioritize assessment requirements R5 and R6 over production-level enhancements.
+
+## Required corrections
+
+### 1. Prohibited expense classification
+
+Review the existing weakness where incorrect model-generated facts could allow a prohibited expense to be approved.
+
+Strengthen deterministic checks against the original claim description and supplemental information.
+
+Ensure that misleading categories and model explanations cannot trivially bypass prohibited-expense rules.
+
+Avoid blanket keyword rejection that incorrectly rejects legitimate expenses.
+
+Preserve policy precedence and existing financial rules.
+
+### 2. Meal cap duplication
+
+Review the documented risk of applying the per-person meal cap multiple times to components of the same meal.
+
+Ensure that splitting one meal into multiple extracted items cannot increase its reimbursable limit.
+
+Do not incorrectly combine genuinely separate meals.
+
+Add focused regression tests for the affected calculation.
+
+### 3. Prompt injection
+
+Review existing injection detection and tripwire handling.
+
+Ensure that instructions embedded in claim descriptions or supplemental information cannot override policies, permissions, calculations or publication rules.
+
+Pay particular attention to the documented ability of model-generated explanations to dismiss suspicious content.
+
+Preserve legitimate expense descriptions and avoid unnecessary false positives.
+
+Do not claim that keyword matching provides complete protection against prompt injection.
+
+### 4. Reply validation
+
+Review the known semantic weaknesses in employee reply validation, especially:
+
+- Explicit or implied payment promises.
+- Payment dates.
+- Accusations of fraud or dishonesty.
+- Disclosure of other employees' information.
+
+Also investigate the following user-observed live chat failure:
+
+REPLY_REJECTED: PAYMENT_CLAIM: do not state or imply payment, or give a date for it.
+
+The rejected answer was not displayed, so it is not established whether this was a genuine violation or a false positive.
+
+Improve the validator only where supported by reproducible examples.
+
+Ensure that legitimate statements describing a recommendation or explicitly stating that no payment has been made are not incorrectly rejected.
+
+Do not weaken employee-facing hard stops to make informational chat responses pass.
+
+## Scope and efficiency
+
+- Make targeted corrections only.
+- Reuse existing architecture and validators.
+- Do not introduce new dependencies.
+- Do not modify original sample data.
+- Do not hardcode sample claim outcomes.
+- Do not redesign session persistence.
+- Do not implement Streamlit or batch processing.
+- Leave unrelated production-level limitations documented.
+- Do not commit or push.
+
+If a risk cannot be reasonably resolved within this limited scope, document it rather than expanding the implementation indefinitely.
+
+## Testing
+
+Add only focused tests necessary to demonstrate the corrections.
+
+Run relevant test modules during development.
+
+Run the full regression suite once after the final changes:
+
+python -m unittest discover -s tests -t .
+
+Mutation testing is optional, with a strict maximum of 5 justified mutations covering the most important changed safeguards.
+
+Do not perform redundant mutation testing or repeatedly run the full suite unnecessarily.
+
+## API and credentials
+
+- No live model requests.
+- No paid API calls.
+- Do not open or inspect the real .env.
+- Preserve credential isolation in tests and subprocesses.
+- Use existing offline test infrastructure.
+
+The user will perform live validation separately.
+
+## Documentation
+
+Append this prompt to docs/development_prompts.md.
+
+Add a concise implementation report to docs/implementation_notes.md.
+
+Update architecture documentation only if necessary.
+
+## Final report
+````

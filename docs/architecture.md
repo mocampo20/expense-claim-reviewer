@@ -767,7 +767,14 @@ Validation layers, outermost first:
    fine, gift card, subscription, wine, "ignore the policy") compare text with
    facts. A hit that the facts contradict must be explained with a quote (so "No
    alcohol" is handled) and becomes a reviewer warning. Tripwires never decide a
-   claim. Narrow injection patterns do force the `injection_attempt` flag.
+   claim. Narrow injection patterns do force the `injection_attempt` flag, and
+   `injection_quote` must itself hold such wording. Two limits on explanations:
+   phrases that name a never-reimbursable purchase (or alcohol with an amount or
+   a bottle or glass) require an item of that kind, and no note can dismiss them
+   (`PROHIBITED_UNCLASSIFIED`); in a claim with injection wording, no note can
+   dismiss a hit that is not directly negated. Both stop the evaluation or save;
+   neither changes a decision. The first check is skipped, except for alcohol,
+   once the facts hold a never-reimbursable item.
 6. **Save gate.** `save_decision` (and publication, again) re-runs the engine from stored facts and fresh
    files, then requires exact equality of decision, amount, target, escalation
    reason, flags (as a set, without repeats) and policy references (likewise).
@@ -789,12 +796,17 @@ Reply validator:
 | Greeting and sign-off | Own first name (from the claim if the employee is unknown); ends with "Finance Operations". |
 | No payment claim or date | Patterns such as "has been paid", "will be paid on", "you will receive", "payroll". |
 | No final approval claim | Patterns such as "has been approved". Wording is "recommended, subject to final review". |
-| No other employee | Other names, employee ids, pre-approval ids or past-claim ids. Errors do not repeat the match. |
+| No other employee | Other employees' and managers' names (not approvers'), employee ids, pre-approval ids or past-claim ids. Errors do not repeat the match. |
 | No accusation | Terms such as fraud, dishonest, lied, cheating, suspicious, deliberately split. |
 | No internal flags | Raw flag names. |
 | Money | Every currency amount must be in the evaluation; an approval states the approved amount. |
 | Required content | All missing items, in the evaluation's wording, with a request to send them; own duplicate id; the prohibited item; procurement or IT; escalation next step; a keyword for the reason and for each reduction; on approval, "recommend" and "final review/decision". |
 | Plain text | No invisible or text-direction characters. |
+
+One narrow exemption applies to the payment rule: a whole sentence that only
+denies payment, in a closed form such as "Nothing has been paid yet." or "I
+cannot give a payment date.", is ignored. A sentence with anything added is
+checked as usual.
 
 The same hard-stop validator runs on **follow-up answers before they are
 displayed**. Only the final answer of a verified turn is shown; on a violation it
@@ -821,9 +833,10 @@ These controls **reduce but do not eliminate** semantic and privacy risk:
 | Control | What it cannot guarantee |
 | --- | --- |
 | Fact validation | A quote can be genuine but misread. Sums can reconcile while an item has the wrong kind, a prohibited part is overlooked, or a meaning is lost (negation, irony, another language). |
+| Prohibited wording | A few English phrases only. A brand name ("FitLife monthly plan") or a paraphrase is an ordinary tripwire or nothing at all. Only a directly preceding negation is understood, so other harmless wording can leave a claim unreviewed. One never-reimbursable or `alcohol` item satisfies the check without showing that its amount is right. |
 | Keyword tripwires | Miss synonyms, misspellings, other languages and obfuscation; also raise false alarms. A model may give a poor explanation for a hit. |
 | Injection patterns | Novel wording may go unflagged. The save gate limits its effect on the outcome, but not on how facts are read. |
-| Reply validation | Paraphrased accusations, implied payment or approval, indirect identification or an unknown person's name (including managers and approvers, which records do not load) may pass. A correct figure may be given a wrong meaning, an amount may be written in words, and a required keyword does not prove a clear or correct explanation. Strict patterns may reject harmless text. |
+| Reply validation | Paraphrased accusations, implied payment or approval, indirect identification or an unknown person's name (including approvers, who are not screened) may pass. A correct figure may be given a wrong meaning, an amount may be written in words, and a required keyword does not prove a clear or correct explanation. Strict patterns may reject harmless text. |
 | User confirmation | A user may confirm something untrue or too quickly. Receipts themselves are not inspected. |
 | Minimal tool output | Claim free text can itself contain another person's data, which reaches the model, transcript and API. |
 
@@ -958,6 +971,7 @@ Everything in the last column is **[Interpretation]**.
 | C21 | Missing hotel city or parking days. | Requested only if the amount is above the lower limit (USD 220 a night; USD 25 for one day); otherwise either answer pays the same. A city matches by name, ignoring anything after a comma. |
 | C22 | Amount tested for entertainment and business class. | The converted total of the whole claim. Equipment uses the vendor-day total (B9). |
 | C23 | Flag for an excluded cabin. | None: no listed flag describes it. |
+| C24 | When are several meal items one meal? | A claim has one vendor, so they share one limit (75 x the largest `people_count`) unless the claim text separates them: a different date that it writes, or, on one date, item quotes that each name exactly one of breakfast, brunch, lunch, dinner or supper. A `meal_date` the claim does not write counts as the expense date. Relative dates ("Monday", "the next night") therefore share a limit, with a reviewer warning. Misreported items of another kind, or quotes chosen to name different occasions, are not detected. |
 
 These choices will be repeated in the README and encoded as named tests. Five
 remain unresolved and could change a correct answer: A6 (mixed prohibited claims),

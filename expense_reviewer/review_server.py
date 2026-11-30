@@ -342,6 +342,7 @@ _GATE_CODES_WITH_SAFE_MESSAGES = {
     "ITEMS_DO_NOT_SUM": "Correct the facts and call evaluate_claim again.",
     "INJECTION_UNFLAGGED": "Correct the facts and call evaluate_claim again.",
     "TRIPWIRE_UNADDRESSED": "Correct the facts and call evaluate_claim again.",
+    "PROHIBITED_UNCLASSIFIED": "Correct the facts and call evaluate_claim again.",
     "INVARIANT_VIOLATED": "Report that the claim was not reviewed.",
     "DECISION_MISMATCH": "Copy the values from the latest evaluation exactly.",
     "REPLY_REJECTED": "Rewrite the reply to fix every listed rule.",

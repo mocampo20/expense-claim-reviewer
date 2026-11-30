@@ -1,7 +1,9 @@
 """Read-only reference data: employees, past claims and exchange rates.
 
-Only the fields the policy needs are kept; manager, notes and other personal
-details in the directory are not loaded. Nothing here writes to ``data/``.
+Only the fields the policy needs are kept; notes and other personal details in
+the directory are not loaded. Manager names are kept apart from the employee
+records, only so that replies can be screened for them. Nothing here writes to
+``data/``.
 """
 
 from collections.abc import Mapping
@@ -89,6 +91,8 @@ class Records:
     employees: Mapping[str, EmployeeRecord]  # keyed by normalized name
     past_claims: tuple[PastClaim, ...]
     fx_rates: Mapping[str, Decimal]  # currency code to USD
+    # Normalized. For screening replies only; no tool returns them.
+    manager_names: frozenset[str] = frozenset()
 
     def employee(self, name: str) -> EmployeeRecord | None:
         """Exact match after normalization; there is no partial matching."""
@@ -164,10 +168,19 @@ def _load_fx_rates(paths: Paths) -> dict[str, Decimal]:
     return rates
 
 
+def _load_manager_names(paths: Paths) -> frozenset[str]:
+    entries = read_json(paths.employees_file).values()
+    names = (entry.get("manager") for entry in entries)
+    return frozenset(
+        normalize_name(name) for name in names if isinstance(name, str) and name.strip()
+    )
+
+
 def load_records(paths: Paths) -> Records:
     """Load all reference data. Fails closed on any unreadable or invalid file."""
     return Records(
         employees=_load_employees(paths),
         past_claims=_load_past_claims(paths),
         fx_rates=_load_fx_rates(paths),
+        manager_names=_load_manager_names(paths),
     )

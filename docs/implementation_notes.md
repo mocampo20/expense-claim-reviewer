@@ -1014,3 +1014,65 @@ turn. Planning them exposed two untested defences (the handler refusal, and
 adoption over a changed transcript); both tests were added before the run.
 
 No live model request or CLI execution was made, and `.env` was not opened.
+
+## Increment 8: guardrails and final corrections
+
+Targeted changes to the existing checks. No new module or dependency, no change
+to `data/`, sessions or persistence. Each weakness was first reproduced offline.
+
+| Risk | Reproduced | Correction |
+| --- | --- | --- |
+| Prohibited item misread | A gym membership, gift cards or groceries classed `other`, plus a tripwire note, evaluated to `approve` and passed the text checks. | New `PROHIBITED_UNCLASSIFIED` check at evaluation and at the save gate: listed phrases in the claim or a supplement need an item of that kind. Notes cannot dismiss them. A directly negated phrase is not a hit. |
+| Meal limit applied twice | 75 + 75 for one solo meal approved 150. | Items of one meal share one limit (C24). Separate meals need a date or occasion that the claim text shows. A line left at zero asks the reply to explain the limit, not a per diem. |
+| Injection | Any claim quote satisfied `injection_quote`; a note could dismiss any tripwire. | The quote must hold detected wording. Notes are refused for non-negated hits in a claim with injection wording. Three narrow patterns were added, "limit" and "cap" can be the thing ignored, and invisible format characters no longer split words. |
+| Reply: payment | "Your reimbursement will arrive.", "Payment will follow." and similar passed. "Nothing has been paid yet." and "I cannot give a payment date." were refused. | Added promise patterns; exempted whole-sentence denials in a closed form. |
+| Reply: accusations | "made up", "fake", "double-dipping", "tried to get around" passed. | Added patterns. |
+| Reply: other people | A manager's name, "other employees" and "your teammate's" passed. | Manager names are loaded for screening only (no tool returns them); added wording. |
+
+Policy order, amounts for single-item meals and the sample outcomes are
+unchanged. The prohibited check never decides a claim: the model must correct the
+facts, after which step 1 rejects as before, or the claim is not reviewed.
+
+### The reported live `PAYMENT_CLAIM`
+
+The withheld answer was not shown, so **its cause is not established**. It may
+have been a real violation. Two false positives of the kind a chat answer could
+contain are fixed (above). One is **known and left in place**: any sentence with
+a money word and a time word is refused, such as "Claims must be submitted within
+60 days to be eligible for reimbursement." ("transfer", as in an airport
+transfer, also counts as a money word). Narrowing that rule would let real
+payment timing through. The same rules still apply to replies and chat answers.
+
+### Limitations
+
+- All text checks are English word matching. They do **not** give complete
+  protection against prompt injection, misclassification or harmful paraphrase.
+  A person must read the claim and the reply.
+- Prohibited phrases are few. "FitLife monthly plan" or "Gym for February" is not
+  a strong hit. Uncommon negations ("no alcohol or gift cards", "gift cards were
+  not claimed") are not understood and can leave a claim unreviewed.
+- A prohibited item given a prohibited kind satisfies the check whatever its
+  amount.
+- Honest separate meals described only by weekday, or on one date without an
+  occasion word, share a limit and may be under-recommended. There is a reviewer
+  warning. A meal component classed as `other` still has no meal limit.
+- Approver names are not screened, because some are job titles. Names unknown to
+  the records still pass.
+- Decisions already saved are not revisited.
+
+### Tests
+
+- Two earlier tests changed because behaviour changed on purpose: an unrelated
+  `injection_quote` is now refused, and a misread gym membership now fails with
+  `PROHIBITED_UNCLASSIFIED`.
+- Run on 2026-11-30, Windows 11, Python 3.10.11, once after the final code
+  change: `python -m unittest discover -s tests -t .` ran 697 tests (680 earlier,
+  17 more): 696 passed, 0 failed, 1 skipped (the symbolic-link test).
+- Five mutations in a scratch copy of `expense_reviewer/`, `tests/` and `data/`
+  (no `.env`), against `test_validators` and `test_engine_rules`: prohibited
+  check disabled; shared meal limit never used up; unwritten meal date accepted;
+  any injection quote accepted; payment denial allowed to continue. All five were
+  detected.
+- All new facts and replies in tests were written by hand. No live model request
+  was made and `.env` was not opened. How a live model responds to the stricter
+  checks is **not verified**.

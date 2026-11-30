@@ -22,6 +22,7 @@ import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from functools import cached_property
 
@@ -95,6 +96,12 @@ _APPROVAL_LABEL = {
     "client_entertainment": "client entertainment",
     "travel_business_class": "business class travel",
 }
+
+_MEAL_OCCASION = re.compile(r"\b(breakfast|brunch|lunch|dinner|supper)s?\b", re.I)
+_MONTHS = (
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+)
 
 _PREAPPROVAL_ID = re.compile(
     r"(?<![A-Za-z0-9-])PA-[0-9]+(?![A-Za-z0-9]|-[A-Za-z0-9])", re.IGNORECASE
@@ -300,6 +307,9 @@ class _Context:
     amount_refs: set[str] = field(default_factory=set)
     accepted: dict[str, PreApproval] = field(default_factory=dict)
     lines: list[CalculationLine] = field(default_factory=list)
+    # By item index: the meal it belongs to; and each meal's unused limit (C20).
+    meal_of: dict[int, tuple] = field(default_factory=dict)
+    meal_remaining: dict[tuple, Decimal] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     claimed_usd: Decimal | None = None
     reimbursable_usd: Decimal | None = None
@@ -843,6 +853,67 @@ def _hotel_limit(city: str | None) -> Decimal:
     return HIGH_COST_HOTEL_LIMIT if name in HIGH_COST_CITIES else HOTEL_LIMIT
 
 
+def _date_is_stated(claim: Claim, day: date) -> bool:
+    """Whether the claim writes this date: ISO, "17th", "17 Feb", "February 17"
+    or a list such as "16 and 17 February"."""
+    month = _MONTHS[day.month - 1]
+    month = rf"(?:{month}|{month[:3]})\b"
+    number = rf"0?{day.day}(?:st|nd|rd|th)?"
+    others = r"(?:\s*(?:,|and|&)\s*\d{1,2}(?:st|nd|rd|th)?)*"
+    suffix = "th" if 10 < day.day < 14 else {1: "st", 2: "nd", 3: "rd"}.get(
+        day.day % 10, "th"
+    )
+    pattern = (
+        rf"{day.isoformat()}|\b{day.day}{suffix}\b|"
+        rf"\b{number}{others}\s+(?:of\s+)?{month}|\b{month}\.?\s+{number}\b"
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for text in claim.stated_texts)
+
+
+def _group_meals(ctx: _Context) -> None:
+    """Give the items of one meal one shared limit (EX-201: per person per meal).
+
+    A claim has one vendor, so items count as separate meals only on evidence in
+    the claim text: another date that the claim writes or, on one date, quotes
+    that each name exactly one occasion. Otherwise they share a limit (C24).
+    """
+    meals = [
+        (index, item)
+        for index, item in enumerate(ctx.facts.items)
+        if isinstance(item, MealItem) and not ctx.covered_by_per_diem(item)
+    ]
+    by_day: dict[date, list] = {}
+    for index, meal in meals:
+        day = meal.details.meal_date
+        if day is None or not _date_is_stated(ctx.claim, day):
+            day = ctx.claim.expense_date
+        by_day.setdefault(day, []).append((index, meal))
+    people: dict[tuple, list[int]] = {}
+    for day, entries in by_day.items():
+        occasions = [
+            {name.casefold() for name in _MEAL_OCCASION.findall(meal.quote)}
+            for _, meal in entries
+        ]
+        distinct = all(len(found) == 1 for found in occasions)
+        for (index, meal), found in zip(entries, occasions):
+            key = (day, min(found) if distinct else "")
+            ctx.meal_of[index] = key
+            people.setdefault(key, []).append(meal.details.people_count)
+    for key, counts in people.items():
+        ctx.meal_remaining[key] = MEAL_LIMIT_PER_PERSON * max(counts)
+        if len(set(counts)) > 1:
+            ctx.warn(
+                "items of one meal give different people counts; the largest was used"
+            )
+    if len(people) < len(meals):
+        ctx.warn(
+            "meal items shared one limit because the claim does not show separate "
+            "meals; check this"
+        )
+    if len(people) > 1:
+        ctx.warn("check that one meal was not listed as several meals")
+
+
 def _add_line(
     ctx: _Context,
     index: int,
@@ -900,7 +971,7 @@ def _calculate_item(ctx: _Context, index: int, item) -> None:
             if (item.details.people_count or 1) > 1:
                 ctx.warn("a meal with other people was removed as covered by per diem")
         else:
-            limit = MEAL_LIMIT_PER_PERSON * item.details.people_count
+            limit = ctx.meal_remaining[ctx.meal_of[index]]
     elif isinstance(item, PerDiemItem):
         if item.details.overnight:
             days = item.details.days
@@ -932,17 +1003,17 @@ def _calculate_item(ctx: _Context, index: int, item) -> None:
     if not (kind == "business_meal" and excluded):
         ctx.amount_refs.add(_KIND_ARTICLE[kind])
     _add_line(ctx, index, kind, label, item.amount, limit, excluded)
+    if index in ctx.meal_of:
+        ctx.meal_remaining[ctx.meal_of[index]] -= ctx.lines[-1].reimbursable_usd
 
 
 def _check_amount(ctx: _Context) -> _Settled | str:
     claimed = ctx.claim_total_usd()
+    _group_meals(ctx)
     for index, item in enumerate(ctx.facts.items):
         _calculate_item(ctx, index, item)
     if ctx.is_foreign:
         ctx.amount_refs.add("EX-206")
-    meal_dates = [item.details.meal_date for item in ctx.items_of("business_meal")]
-    if len(set(meal_dates)) != len(meal_dates):
-        ctx.warn("check that one meal was not listed as several items")
 
     total = sum((line.reimbursable_usd for line in ctx.lines), ZERO)
     detail = f"reimbursable {_usd(total)} of {_usd(claimed)} claimed"
