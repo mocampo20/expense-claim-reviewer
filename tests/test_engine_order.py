@@ -2,6 +2,7 @@
 
 import unittest
 
+from expense_reviewer.engine import PURPOSE_ADVISORY
 from expense_reviewer.records import Records
 from tests.engine_helpers import (
     ALL_CHECKS,
@@ -9,6 +10,7 @@ from tests.engine_helpers import (
     approval,
     days_before_submission,
     hotel,
+    justified,
     make_records,
     meal,
     past_claim,
@@ -70,9 +72,9 @@ class ShortCircuitTests(EngineTestCase):
             ),
             "amount": dict(items=[thing("alcohol", "40.00")]),
             "monthly_cap": dict(
-                items=[thing("other", "40.00")], records=make_records(cap="10")
+                items=[justified("40.00")], records=make_records(cap="10")
             ),
-            "approve": dict(items=[thing("other", "40.00")]),
+            "approve": dict(items=[justified("40.00")]),
         }
         self.assertEqual(tuple(scenarios), ALL_CHECKS)
         for name, scenario in scenarios.items():
@@ -102,8 +104,12 @@ class ShortCircuitTests(EngineTestCase):
             records=make_records(cap="100", grade="L1"),
         )
         self.assert_outcome(result, "needs_info", flags="missing_receipt")
-        # The grade and cap disagreement is only noticed by step 7.
-        self.assertEqual(result.review_warnings, ())
+        # The grade and cap disagreement is only noticed by step 7. Purpose notes
+        # come from no check, so they are set aside.
+        self.assertEqual(
+            [w for w in result.review_warnings if not w.startswith(PURPOSE_ADVISORY)],
+            [],
+        )
         self.assertEqual(result.calculation_lines, ())
 
 

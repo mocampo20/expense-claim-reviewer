@@ -213,7 +213,8 @@ currency, receipt, pre_approval, description`. These match `data/claims.json`.
 ```text
 Facts
   items[]: kind, description, amount (decimal string, claim currency),
-           quote (verbatim text supporting the classification), details
+           quote (verbatim text supporting the classification), details,
+           business_purpose_quote (optional; see C25)
   injection_quote: string | null
   tripwire_notes[]: { term, quote, explanation }
 
@@ -958,8 +959,8 @@ Everything in the last column is **[Interpretation]**.
 | C8 | Solo meal. | No attendee list needed; $75 limit still applies. |
 | C9 | Business class under 6 hours. | Not reimbursable, removed at step 6; alone this becomes `reject` (A5). Known business class with unknown duration: `needs_info`. |
 | C10 | Cabin not stated, or first/premium cabin. | Unknown cabin is always `needs_info`, because eligibility differs by cabin; never assume economy. First/premium: not economy, so treated as C9 under 6 hours; at 6 hours or more the policy is silent, so `needs_info` with a reviewer warning. Unknown duration: `needs_info`. |
-| C11 | Items with no specific rule. | Literal step 8: actual cost, EX-204 receipt rule, reviewer warning. No limit is invented. |
-| C12 | Entertainment of $200 or less. | No pre-approval; EX-204 receipt and other rules still apply. |
+| C11 | Items with no specific rule (`other`). No article says whether such an item is for work or may be reimbursed. | A stated work purpose is required (C25); without one, `needs_info` at step 5, citing EX-200. **No article states this requirement.** With a purpose: actual cost, EX-204 receipt rule, reviewer warning, and no invented limit. EX-204 is cited for the receipt rule only; it does not make an expense reimbursable. |
+| C12 | Entertainment of $200 or less. EX-201 defines client entertainment and requires pre-approval over $200, but does not say what a smaller claim must state. | No pre-approval, but the claim must state its work purpose (C25), because an event with no stated client or work connection is not shown to be client entertainment. The same applies above $200: a pre-approval does not replace the purpose. This is our reading; **EX-201 does not ask for a stated purpose.** Without one: `needs_info`, citing EX-200. EX-201, EX-204 receipt and other rules still apply. |
 | C13 | Breakdown contradicts claimed total. | If the model mis-transcribed: tool error. If the claim itself is inconsistent: `needs_info`. |
 | C14 | Future expense date. | Refuse at `submit`; in an imported file, `needs_info`. |
 | C15 | Day count for lateness. | Difference of UTC calendar dates. |
@@ -972,12 +973,57 @@ Everything in the last column is **[Interpretation]**.
 | C22 | Amount tested for entertainment and business class. | The converted total of the whole claim. Equipment uses the vendor-day total (B9). |
 | C23 | Flag for an excluded cabin. | None: no listed flag describes it. |
 | C24 | When are several meal items one meal? | A claim has one vendor, so they share one limit (75 x the largest `people_count`) unless the claim text separates them: a different date that it writes, or, on one date, item quotes that each name exactly one of breakfast, brunch, lunch, dinner or supper. A `meal_date` the claim does not write counts as the expense date. Relative dates ("Monday", "the next night") therefore share a limit, with a reviewer warning. Misreported items of another kind, or quotes chosen to name different occasions, are not detected. |
+| C25 | How is a work purpose established (C11, C12)? | See section 9.4. |
 
 These choices will be repeated in the README and encoded as named tests. Five
 remain unresolved and could change a correct answer: A6 (mixed prohibited claims),
 A2/A3 (step and flag for EX-203 rejections), B6 (uncited approvals, including split
 coverage), C1 (split purchases outside equipment) and C4 (small ground-transport
 receipts).
+
+### 9.4 Business purpose (C25)
+
+All of this is **[Interpretation]**. The supplied policy files are unchanged, and
+the policy has no general rule that every expense must state a purpose. EX-201
+asks for one only for a meal with two or more people. EX-200 is cited for the
+request because it defines `needs_info`, not because it requires a purpose.
+
+**Evidence.** `business_purpose_quote` is optional. If present, it must appear
+word for word in the description or in one supplement, for any item kind;
+otherwise the evaluation fails with `QUOTE_NOT_IN_CLAIM`. The category, vendor and
+pre-approval fields cannot supply it. A quote holding a known injection wording is
+refused (`PURPOSE_IS_INSTRUCTION`). A one-word quote counts as no purpose.
+
+**Meaning.** The extractor is told to return `null` for a missing, vague or
+insufficient reason. **Code cannot check this.** It shows that the words are in
+the claim, not that they are a work reason, that they belong to that item or that
+they are true. No list of personal-expense words is used. For `other` and
+`client_entertainment`, an accepted quote therefore also adds a reviewer note that
+asks a person to judge it.
+
+**Effect on decisions.** Only `other` and `client_entertainment` require a
+purpose. The request is part of step 5, so earlier checks still win, all missing
+items are asked for together, and the monthly cap is not reached. A purpose added
+later as a supplement can resolve it through a reevaluation (C17); it remains an
+unverified statement.
+
+**Notes for other kinds.** If another reimbursable item has no quoted purpose, the
+evaluation adds a reviewer warning that starts "Business purpose note (advisory,
+not a policy violation)". It changes no decision, amount, flag, reference or
+reply, the model does not see it, and the Streamlit page shows it apart from other
+warnings. Rejections, alcohol, meals covered by a per diem and group meals (the
+EX-201 rule) get none, nor does a solo meal whose `details.business_purpose` is
+set; that older field is not quote-checked.
+
+**Known gap.** These other kinds can still be recommended for approval with no
+work purpose, including a personal item that the extractor classifies as one of
+them. EX-203 and EX-202 allow, for example, small equipment and parking with a
+receipt, and we do not add a condition to those rules.
+
+**Earlier data.** Facts and review records without the field remain valid. Saved
+decisions are not reevaluated or annotated; the rule applies from the next
+evaluation. Because the facts are part of the evaluation fingerprint, new
+`evaluation_id` values differ from those computed before this field existed.
 
 ## 10. Security and privacy
 

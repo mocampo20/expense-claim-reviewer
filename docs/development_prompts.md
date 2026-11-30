@@ -1758,3 +1758,357 @@ Requirements:
 
 Report the changes, test results and remaining limitations, then stop.
 ````
+
+## Prompt #012
+
+An earlier version of this prompt ("Increment 9: Streamlit UI") was interrupted
+during implementation and replaced by the version below.
+
+````text
+# Prompt #012 — Increment 9A: Streamlit Core
+
+## 1. Context
+
+The core Expense Claim Reviewer application is complete and validated.
+
+Current project status:
+
+- All ten sample claims produced the expected financial decisions, amounts, policy references, flags and escalation targets.
+- Total recommended amount: USD 798.00.
+- All ten generated decision files are committed in results/.
+- Genuine SDK session persistence was demonstrated across application restarts.
+- Supplemental information and decision reevaluation were validated.
+- 698 automated tests: 697 passed, 0 failed, 1 skipped.
+- 126 targeted mutations detected during previous increments.
+
+The existing backend and security controls must remain intact.
+
+## 2. Objective
+
+Implement a polished, functional Streamlit web interface for the existing Expense Claim Reviewer application.
+
+The primary objective is to satisfy the following assessment stretch goal:
+
+> A web UI (for example Streamlit) with live progress while the agent works.
+
+Reuse the existing backend. Do not duplicate financial rules, MCP tools, agent orchestration, validation or persistent session management.
+
+## 3. UI Design
+
+Use English for all application labels and messages.
+
+Create a professional financial application with:
+
+- Clean, modern layout.
+- Navy blue and neutral color palette.
+- Sidebar navigation.
+- Financial summary cards.
+- Readable tables.
+- Consistent decision indicators.
+- Clear loading, success, warning and error states.
+
+Prefer native Streamlit components over custom HTML, CSS or additional frontend libraries.
+
+Organize the application into four sections:
+
+- Dashboard
+- New Claim
+- Claims & Review
+- AI Chat
+
+## 4. Dashboard
+
+Display actual runtime data:
+
+- Total claims.
+- Pending reviews.
+- Reviewed claims.
+- Recommended approvals.
+- Rejected claims.
+- Claims requiring additional information.
+- Escalated claims.
+- Total recommended amount in USD.
+
+Include:
+
+- Decision distribution chart.
+- Claims summary table.
+- Claim ID, employee, expense date, original amount, currency and review status.
+
+All metrics must be calculated dynamically from actual runtime records.
+
+Do not hardcode sample results or dashboard metrics.
+
+Clearly distinguish AI recommendations from final human approvals or actual payments.
+
+## 5. New Claim
+
+Provide a form for submitting expenses using the existing intake models and validation.
+
+Include all required claim fields from the current implementation.
+
+Where appropriate, use dropdowns, date pickers and numeric inputs.
+
+Requirements:
+
+- Reuse existing employee records and supported currencies.
+- Display validation errors clearly.
+- Save valid claims using existing intake and storage functions.
+- Display the generated claim ID.
+- Preserve claims across application restarts.
+- Optionally provide an explicit action to import the original sample claims.
+
+Submitting or importing claims must not automatically trigger a live AI review.
+
+## 6. Claims & Review
+
+Allow the user to select and inspect a claim.
+
+Display:
+
+- Original claim information.
+- Review status.
+- Current verified decision, if available.
+- Recommended amount in USD.
+- Policy references.
+- Flags.
+- Escalation target and reason, when available.
+- Employee draft reply.
+- Reviewer warnings.
+- Decision revision.
+
+Provide an explicit Run AI Review button.
+
+Before executing a live review:
+
+- Clearly warn that the operation consumes API credits.
+- Display the configured per-run budget.
+- Require explicit user confirmation.
+
+Reuse the existing agent orchestration, hooks, verification and publication mechanisms.
+
+Preserve existing verified decisions if a new review fails.
+
+## 7. Live Agent Progress — Assessment Bonus
+
+This is a central requirement of this increment.
+
+While the agent is actively reviewing a claim, progressively display genuine execution events.
+
+Include, where available:
+
+- Current execution status.
+- Elapsed execution time.
+- MCP tool names.
+- Sanitized tool call results or summaries.
+- Tool errors.
+- Agent recovery attempts.
+- Verification status.
+- Successful decision publication.
+
+The progress display must update while the agent is working, not only after execution completes.
+
+Do not simulate progress or invent tool events.
+
+Do not expose credentials, unrestricted tool payloads, hidden model reasoning or sensitive internal information.
+
+Reuse the existing event handling, audit mechanisms and RunMonitor wherever possible.
+
+If a minimal backend event callback is necessary, introduce it without changing existing CLI behavior, financial rules or security controls.
+
+Clearly distinguish:
+
+- Execution in progress.
+- Execution failed.
+- Verification failed.
+- Verified decision published.
+
+Display actual available cost and execution metadata after completion.
+
+Do not present estimated SDK costs as exact billing charges.
+
+## 8. AI Chat
+
+Provide a conversational interface using native Streamlit chat components.
+
+Allow the user to:
+
+- Select a claim.
+- Resume its existing SDK conversation.
+- Ask informational follow-up questions.
+- Provide supplemental information.
+- Request reevaluation after adding information.
+- Inspect the updated verified decision.
+
+Requirements:
+
+- Reuse the existing persistent session implementation.
+- Preserve genuine conversation continuity across application restarts.
+- Display screened answers and sanitized tool traces.
+- Require explicit confirmation before saving supplemental information.
+- Require explicit authorization before live reevaluation.
+- Display updated decisions only after verified publication.
+
+Clearly indicate that live chat and reevaluation consume API credits.
+
+Streamlit session state may manage presentation state but must not replace persistent SDK session storage.
+
+Do not silently reconstruct a conversation if genuine session resumption fails.
+
+## 9. API Usage and Rerun Protection
+
+Streamlit reruns the application script when users interact with widgets.
+
+Ensure that live operations are never triggered automatically by:
+
+- Initial page load.
+- Navigation.
+- Selecting a claim.
+- Widget changes.
+- Refreshing the page.
+- Streamlit reruns.
+
+Prevent accidental duplicate requests caused by repeated submissions or reruns.
+
+Use explicit user actions and appropriate execution-state management.
+
+Preserve the existing per-run budget, turn and timeout limits.
+
+Do not introduce automatic live retries.
+
+## 10. Security and Configuration
+
+Preserve all existing security controls:
+
+- Explicit MCP tool allowlist.
+- Hook-based restrictions.
+- Policy Engine.
+- Save Gate.
+- Decision verification.
+- Prompt injection protections.
+- Reply hard stops.
+- Sanitized audit logs.
+- Session isolation.
+
+Additional requirements:
+
+- Never expose API keys through the UI.
+- Never request an API key through a Streamlit widget.
+- Reuse the existing configuration system.
+- Keep the application local-only by default.
+- Use an isolated runtime directory for UI demonstrations.
+- Never modify committed results/ files through the UI.
+- Display sanitized and actionable error messages.
+- Do not claim that payments, emails or escalations have actually been executed.
+
+## 11. Implementation Scope
+
+Keep this increment focused and maintainable.
+
+- Prefer a root-level Streamlit entry point: app.py.
+- Introduce minimal supporting modules where justified.
+- Add Streamlit as a pinned dependency compatible with Python 3.10.11.
+- Avoid unnecessary third-party dependencies.
+- Preserve all existing CLI functionality.
+- Do not duplicate existing backend logic.
+- Do not modify the original sample data.
+- Do not modify the committed results.
+- Do not perform broad backend refactoring.
+
+Keep UI presentation separate from backend operations so that future extensions can reuse the application.
+
+The following features are explicitly outside the scope of this increment:
+
+- Authentication and login.
+- Role-based access control.
+- Separate employee, administrator or reviewer portals.
+- Human approval workflows.
+- External databases.
+- Deployment infrastructure.
+- Real payments or email notifications.
+
+Do not implement these features yet.
+
+## 12. Testing
+
+Add a small, focused set of offline tests covering critical UI integration behavior.
+
+Prioritize:
+
+- Claim submission through existing validation.
+- Dashboard metrics calculated from runtime data.
+- No automatic live API requests.
+- Prevention of duplicate live requests.
+- Progressive display of genuine mocked execution events.
+- Preservation of verified decisions after failures.
+- Correct delegation to existing session and review operations.
+
+Mock all live model operations.
+
+Ensure tests cannot inherit real API credentials.
+
+Run relevant tests, followed by the full regression suite once after the final implementation changes.
+
+No mutation testing is required for this increment.
+
+Avoid unnecessary test expansion.
+
+## 13. API Restrictions
+
+A real API key exists locally.
+
+You must not:
+
+- Access or inspect the real .env file.
+- Read or expose real API credentials.
+- Make live model requests.
+- Execute real AI reviews.
+- Execute real AI chat sessions.
+- Consume API credits.
+
+Use mocked or synthetic data for development and testing.
+
+The user will perform manual live validation separately.
+
+## 14. Documentation
+
+Append this prompt to docs/development_prompts.md.
+
+Add a concise implementation report to docs/implementation_notes.md.
+
+Document:
+
+- Dependency installation.
+- Application launch command.
+- Runtime directory behavior.
+- UI navigation.
+- Live progress implementation.
+- API usage safeguards.
+- Manual validation steps.
+- Known limitations.
+
+Defer comprehensive README and reflection work to the final documentation increment.
+
+## 15. Final Report
+
+Provide a concise report containing:
+
+1. UI features implemented.
+2. Files created and modified.
+3. Existing backend components reused.
+4. Dependency changes.
+5. How genuine live progress is displayed.
+6. How automatic and duplicate API requests are prevented.
+7. Test results.
+8. Installation and launch commands for Windows PowerShell.
+9. Manual validation instructions.
+10. Known limitations.
+11. Confirmation that no real API requests were made.
+12. Confirmation that no real credentials were accessed.
+
+Keep the implementation proportional to the assessment bonus.
+
+Do not commit or push.
+
+Stop after completing Increment 9A. Do not proceed to authentication, role-based portals, human approval workflows or final documentation.
+````

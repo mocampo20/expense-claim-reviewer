@@ -309,6 +309,9 @@ class _Item(_Strict):
     amount: DecimalText | None
     # Verbatim claim text that supports the classification.
     quote: LongText
+    # Verbatim description or supplement text that states why the expense was for
+    # work. None if neither says. Optional, so earlier facts stay valid.
+    business_purpose_quote: LongText | None = None
 
 
 class MealItem(_Item):

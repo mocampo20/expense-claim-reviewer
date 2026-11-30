@@ -12,6 +12,7 @@ from tests.engine_helpers import (
     days_before_submission,
     flight,
     hotel,
+    justified,
     make_records,
     meal,
     past_claim,
@@ -59,7 +60,7 @@ class DuplicateTests(EngineTestCase):
     def outcome(self, **past):
         amount = past.pop("amount", Decimal("40.00"))
         records = make_records(past=[past_claim(amount, **past)])
-        return self.run_claim(thing("other", "40.00"), records=records).decision
+        return self.run_claim(justified("40.00"), records=records).decision
 
     def test_matching_ignores_case_spacing_and_status(self):
         self.assertEqual(
@@ -83,7 +84,7 @@ class DuplicateTests(EngineTestCase):
 
     def test_near_vendor_is_only_a_warning(self):
         records = make_records(past=[past_claim("40.00", vendor="Test Vendor Ltd")])
-        result = self.run_claim(thing("other", "40.00"), records=records)
+        result = self.run_claim(justified("40.00"), records=records)
         self.assertEqual(result.decision, "approve")
         self.assertIn("possible duplicate", " ".join(result.review_warnings))
 
@@ -93,7 +94,7 @@ class DeadlineTests(EngineTestCase):
         for days, decision in ((59, "approve"), (60, "approve"), (61, "escalate")):
             with self.subTest(days=days):
                 result = self.run_claim(
-                    thing("other", "10.00"),
+                    justified("10.00"),
                     expense_date=days_before_submission(days),
                 )
                 self.assertEqual(result.decision, decision)
@@ -101,14 +102,14 @@ class DeadlineTests(EngineTestCase):
     def test_lateness_uses_utc_calendar_dates(self):
         # 00:30 at +02:00 is still the previous day in UTC: 60 days.
         result = self.run_claim(
-            thing("other", "10.00"),
+            justified("10.00"),
             expense_date=days_before_submission(60),
             submitted_at="2026-03-03T00:30:00+02:00",
         )
         self.assertEqual(result.decision, "approve")
 
     def test_future_expense_date_needs_information(self):
-        result = self.run_claim(thing("other", "10.00"), expense_date="2026-03-03")
+        result = self.run_claim(justified("10.00"), expense_date="2026-03-03")
         self.assert_outcome(result, "needs_info")
 
 
@@ -166,7 +167,7 @@ class SplitTests(EngineTestCase):
 
     def test_non_equipment_is_never_a_split(self):
         records = make_records(past=[past_claim("140.00")])
-        result = self.run_claim(thing("other", "140.00", "Supplies"),
+        result = self.run_claim(justified("140.00", "Supplies"),
                                 records=records, vendor="Another Shop")
         self.assertEqual(result.decision, "approve")
 
@@ -260,7 +261,7 @@ class PreApprovalTests(EngineTestCase):
 
     def test_entertainment_threshold_and_validity(self):
         show = lambda amount, **kw: self.run_claim(
-            thing("client_entertainment", amount), **kw
+            justified(amount, kind="client_entertainment"), **kw
         )
         self.assert_outcome(show("200.00"), "approve", "200.00")
         self.assert_invalid(show("200.01"))
@@ -273,7 +274,8 @@ class PreApprovalTests(EngineTestCase):
 
     def test_one_reference_cannot_cover_two_types(self):
         result = self.run_claim(
-            thing("equipment", "300.00"), thing("client_entertainment", "300.00"),
+            thing("equipment", "300.00"),
+            justified("300.00", kind="client_entertainment"),
             records=make_records(approval()), pre_approval="PA-7001",
         )
         self.assert_invalid(result)
@@ -283,7 +285,7 @@ class PreApprovalTests(EngineTestCase):
 class ReceiptTests(EngineTestCase):
     def test_general_threshold(self):
         for amount, decision in (("24.99", "approve"), ("25.00", "needs_info")):
-            for entry in (thing("other", amount), meal(amount)):
+            for entry in (justified(amount), meal(amount)):
                 with self.subTest(amount=amount, kind=entry["kind"]):
                     result = self.run_claim(entry, receipt="missing")
                     self.assertEqual(result.decision, decision)
@@ -305,10 +307,10 @@ class ReceiptTests(EngineTestCase):
         self.assert_outcome(result, "approve", "180.00")
 
     def test_threshold_applies_to_the_converted_item(self):
-        small = self.run_claim(thing("other", "22.72"), receipt="missing",
+        small = self.run_claim(justified("22.72"), receipt="missing",
                                currency="EUR")
         self.assertEqual(small.decision, "approve")  # USD 24.99
-        large = self.run_claim(thing("other", "22.73"), receipt="missing",
+        large = self.run_claim(justified("22.73"), receipt="missing",
                                currency="EUR")
         self.assertEqual(large.decision, "needs_info")  # USD 25.00
         self.assert_refs(large, "200 204 206")
@@ -323,7 +325,10 @@ class ReceiptTests(EngineTestCase):
         self.assert_outcome(
             result, "needs_info", flags="missing_receipt invalid_preapproval"
         )
-        self.assertEqual(len(result.missing_items), 5)
+        self.assertEqual(len(result.missing_items), 6)
+        self.assertIn(
+            "the business purpose of this expense: Item", result.missing_items
+        )
         self.assert_refs(result, "200 201 204 206")
 
 
@@ -474,7 +479,7 @@ class MonthlyCapTests(EngineTestCase):
         ):
             with self.subTest(spent=spent):
                 result = self.run_claim(
-                    thing("other", "100.00"),
+                    justified("100.00"),
                     records=make_records(cap="1000", spent=spent, grade="L9"),
                 )
                 self.assertEqual(result.decision, decision)
@@ -496,12 +501,12 @@ class MonthlyCapTests(EngineTestCase):
 
 class UnknownDataTests(EngineTestCase):
     def test_unknown_employee(self):
-        result = self.run_claim(thing("other", "10.00"), employee="Nadia")
+        result = self.run_claim(justified("10.00"), employee="Nadia")
         self.assert_outcome(result, "needs_info")
         self.assertIn("identity", result.missing_items[0])
 
     def test_unsupported_currency_never_gets_a_rate(self):
-        for entry in (thing("other", "10.00"), thing("equipment", "5000.00")):
+        for entry in (justified("10.00"), thing("equipment", "5000.00")):
             with self.subTest(kind=entry["kind"]):
                 result = self.run_claim(entry, currency="CHF")
                 self.assert_outcome(result, "needs_info")
@@ -529,7 +534,7 @@ class RoundingTests(EngineTestCase):
             ("EUR", "0.05", "0.06"),   # 0.055
         ):
             with self.subTest(currency=currency):
-                result = self.run_claim(thing("other", amount), currency=currency)
+                result = self.run_claim(justified(amount), currency=currency)
                 self.assertEqual(result.approved_amount_usd, Decimal(expected))
 
     def test_line_rounding_never_exceeds_the_claim(self):
@@ -557,7 +562,7 @@ class RoundingTests(EngineTestCase):
                     )
 
     def test_schema_refuses_an_excessive_or_forbidden_approval(self):
-        good = self.run_claim(thing("other", "10.00"))
+        good = self.run_claim(justified("10.00"))
         for change in (
             {"approved_amount_usd": Decimal("10.01")},
             {"claimed_amount_usd": None},
@@ -592,7 +597,7 @@ class FactValidationTests(EngineTestCase):
 
     def test_unknown_item_amount_needs_information(self):
         result = self.run_claim(
-            {**thing("other", "1.00"), "amount": None}, amount="80.00"
+            {**justified("1.00"), "amount": None}, amount="80.00"
         )
         self.assert_outcome(result, "needs_info")
 

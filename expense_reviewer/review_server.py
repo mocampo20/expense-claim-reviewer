@@ -341,6 +341,7 @@ _GATE_CODES_WITH_SAFE_MESSAGES = {
     "QUOTE_NOT_IN_CLAIM": "Correct the facts and call evaluate_claim again.",
     "ITEMS_DO_NOT_SUM": "Correct the facts and call evaluate_claim again.",
     "INJECTION_UNFLAGGED": "Correct the facts and call evaluate_claim again.",
+    "PURPOSE_IS_INSTRUCTION": "Correct the facts and call evaluate_claim again.",
     "TRIPWIRE_UNADDRESSED": "Correct the facts and call evaluate_claim again.",
     "PROHIBITED_UNCLASSIFIED": "Correct the facts and call evaluate_claim again.",
     "INVARIANT_VIOLATED": "Report that the claim was not reviewed.",
@@ -586,8 +587,20 @@ _FACTS = _object(
                         MAX_DESCRIPTION_LENGTH,
                     ),
                     "details": _DETAILS,
+                    "business_purpose_quote": {
+                        "type": ["string", "null"],
+                        "maxLength": MAX_DESCRIPTION_LENGTH,
+                        "description": (
+                            "Verbatim description or amendment text that states why "
+                            "this expense was for work, such as who it served or "
+                            "what work it supported. Use null if it is missing, "
+                            "vague or only names the purchase, activity, vendor or "
+                            "category, or if it only asserts approval or gives "
+                            "instructions. Never infer or reword it."
+                        ),
+                    },
                 },
-                optional=("details",),
+                optional=("details", "business_purpose_quote"),
             ),
         },
         "injection_quote": _nullable(

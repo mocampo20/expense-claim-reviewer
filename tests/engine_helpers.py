@@ -15,6 +15,8 @@ PERSON = "Nadia Brook"
 EXPENSE_DATE = "2026-02-26"
 RATES = {"USD": "1.0", "EUR": "1.10", "GBP": "1.30", "INR": "0.012"}
 QUOTE = "Expense"
+# A work purpose that the default description states.
+PURPOSE = "for client work"
 ALL_CHECKS = tuple(name for _, name, _ in engine.CHECKS)
 
 
@@ -61,7 +63,7 @@ def make_claim(amount, **changes):
         "employee": PERSON,
         "expense_date": EXPENSE_DATE,
         "amount": Decimal(amount),
-        "description": QUOTE,
+        "description": f"{QUOTE} {PURPOSE}",
     }
     values.update(changes)
     return Claim.model_validate(claim_data(**values))
@@ -74,6 +76,11 @@ def days_before_submission(days):
 
 def thing(kind, amount, description="Item", **details):
     return item(kind, description, amount, QUOTE, **details)
+
+
+def justified(amount, description="Item", kind="other"):
+    """An item with a quoted work purpose, for tests about some other rule."""
+    return {**thing(kind, amount, description), "business_purpose_quote": PURPOSE}
 
 
 def meal(amount, people=1, **details):

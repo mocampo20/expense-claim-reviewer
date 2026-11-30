@@ -34,6 +34,7 @@ htmlcov/
 /logs/
 /sessions/
 /.sessions/
+/ui_runtime/
 *.log
 # Deliverables may include logs (for example a tool-call trace).
 !/evidence/**/*.log

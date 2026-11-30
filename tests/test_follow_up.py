@@ -12,7 +12,11 @@ from unittest import mock
 
 from expense_reviewer import agent, sessions
 from expense_reviewer.agent import CancelRequest, RunStatus
-from expense_reviewer.prompts import MAX_QUESTION_LENGTH, review_prompt
+from expense_reviewer.prompts import (
+    CHAT_SYSTEM_PROMPT,
+    MAX_QUESTION_LENGTH,
+    review_prompt,
+)
 from expense_reviewer.review_context import (
     INBOX_READ_TOOL,
     ReviewContext,
@@ -220,6 +224,35 @@ class InformationalTests(TurnCase):
                 self.assertIn(code, " ".join(outcome.details))
                 self.assertNotIn(answer, " ".join(outcome.details))
         self.assertEqual(self.audit_events()[-1], "answer_withheld")
+
+    async def test_a_quoted_decision_code_is_still_withheld(self):
+        outcome = await self.turn(
+            answering('The saved recommendation is "needs_info".'),
+            question=NEW_INFORMATION,
+        )
+        self.assert_failed(outcome, RunStatus.ANSWER_WITHHELD)
+        self.assertIn("INTERNAL_TERM", " ".join(outcome.details))
+        # Offering information in a question records nothing.
+        self.assertEqual(self.context.load_claim().supplements, ())
+        self.assertFalse(self.paths.amendments.exists())
+
+    async def test_the_plain_wording_of_that_decision_is_delivered(self):
+        answer = "The saved recommendation is that more information is needed."
+        outcome = await self.turn(answering(answer))
+        self.assertIs(outcome.status, RunStatus.ANSWERED, outcome)
+        self.assertEqual(outcome.answer, answer)
+        self.assertEqual(self.decision_files(), self.published)
+
+    def test_the_chat_prompt_gives_wording_for_any_interface(self):
+        for expected in (
+            "this message was not recorded",
+            "supplemental information, then request a reevaluation",
+            "Never write needs_info; say 'more information is needed'",
+        ):
+            self.assertIn(expected, CHAT_SYSTEM_PROMPT)
+        for command in ("/add", "/reevaluate"):
+            self.assertNotIn(command, CHAT_SYSTEM_PROMPT)
+        self.assertLess(len(CHAT_SYSTEM_PROMPT), 2000)  # on the command line
 
     async def test_a_turn_without_an_answer_is_not_a_success(self):
         outcome = await self.turn(answering("   "))

@@ -165,7 +165,17 @@ def _has_injection(text: str) -> bool:
 
 def check_injection(claim: Claim, facts: Facts) -> list[str]:
     """A known injection wording forces the ``injection_attempt`` flag, and the
-    quote must hold such wording, so that unrelated text cannot stand in for it."""
+    quote must hold such wording, so that unrelated text cannot stand in for it.
+    Such wording can never serve as a business purpose."""
+    if any(
+        item.business_purpose_quote is not None
+        and _has_injection(item.business_purpose_quote)
+        for item in facts.items
+    ):
+        return [
+            "PURPOSE_IS_INSTRUCTION: a business_purpose_quote holds instructions to "
+            "the reviewer; quote only a stated work reason, or use null"
+        ]
     found = any(_has_injection(text) for text in claim.stated_texts)
     quote = facts.injection_quote
     if found and (quote is None or not _has_injection(quote)):

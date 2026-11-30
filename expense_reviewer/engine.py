@@ -71,6 +71,15 @@ HIGH_COST_CITIES = frozenset(
 
 ZERO = Decimal("0.00")
 
+# [Interpretation] C11 and C12, not policy text: these kinds need a stated work
+# purpose before approval. For other reimbursable kinds a missing purpose only
+# warns the reviewer. No article states this requirement.
+PURPOSE_REQUIRED_KINDS = frozenset({"other", "client_entertainment"})
+# A single word cannot state a reason. This is a floor, not a test of meaning.
+MIN_PURPOSE_WORDS = 2
+# Starts every reviewer note about a business purpose, to set it apart.
+PURPOSE_ADVISORY = "Business purpose note (advisory, not a policy violation): "
+
 # The article whose rules govern each reimbursable kind.
 _KIND_ARTICLE = {
     "business_meal": "EX-201",
@@ -145,6 +154,16 @@ def _check_quotes(claim: Claim, facts: Facts) -> None:
         f"{name}: not found verbatim in the claim"
         for name, quote in quotes
         if not any(quote in text for text in texts)
+    ]
+    # A purpose must come from what was written about the expense: the category,
+    # vendor and pre-approval fields cannot supply it.
+    purpose_texts = (claim.description, *(entry.text for entry in claim.supplements))
+    missing += [
+        f"items.{i}.business_purpose_quote: not found verbatim in the description "
+        "or a supplement"
+        for i, item in enumerate(facts.items)
+        if item.business_purpose_quote is not None
+        and not any(item.business_purpose_quote in text for text in purpose_texts)
     ]
     if missing:
         raise FactsError("QUOTE_NOT_IN_CLAIM", missing)
@@ -715,6 +734,22 @@ def _detail_gaps(ctx: _Context, item) -> list[_Missing]:
     return []
 
 
+def stated_purpose(item) -> str | None:
+    """The item's quoted work purpose, or None if it is absent or too short.
+
+    ``_check_quotes`` has shown that the quote is in the claim. Whether it is a
+    real work reason is the extractor's judgement; code cannot check that.
+    """
+    quote = item.business_purpose_quote
+    if quote is None or len(quote.split()) < MIN_PURPOSE_WORDS:
+        return None
+    return quote
+
+
+def _purpose_request(item) -> str:
+    return f"the business purpose of this expense: {item.description}"
+
+
 def _item_gaps(ctx: _Context) -> list[_Missing]:
     gaps = []
     for item in ctx.facts.items:
@@ -735,6 +770,9 @@ def _item_gaps(ctx: _Context) -> list[_Missing]:
                     )
                 )
         gaps.extend(_detail_gaps(ctx, item))
+        if item.kind in PURPOSE_REQUIRED_KINDS and stated_purpose(item) is None:
+            # EX-200 defines needs_info; the requirement itself is C11 and C12.
+            gaps.append(_missing(_purpose_request(item), "EX-200"))
     return gaps
 
 
@@ -1076,6 +1114,39 @@ def _approve(ctx: _Context) -> _Settled:
     )
 
 
+# --- Reviewer notes on business purpose ---------------------------------------
+
+
+def _note_purposes(ctx: _Context, outcome: _Settled) -> None:
+    """Tell the reviewer what is known about each item's work purpose.
+
+    These notes run after the decision is settled and cannot change it, its flags
+    or its references. A rejection pays nothing, so it gets none.
+    """
+    if outcome.decision == "reject":
+        return
+    for item in ctx.facts.items:
+        kind, name = item.kind, item.description
+        if kind not in _KIND_ARTICLE or kind == "alcohol":
+            continue  # never reimbursed
+        if isinstance(item, MealItem):
+            if ctx.covered_by_per_diem(item):
+                continue
+            # A group meal's purpose is a policy requirement (EX-201, step 5).
+            if (item.details.people_count or 1) > 1:
+                continue
+            if item.details.business_purpose is not None:
+                continue
+        if stated_purpose(item) is not None:
+            if kind in PURPOSE_REQUIRED_KINDS:
+                ctx.warn(
+                    f"{PURPOSE_ADVISORY}the quote for '{name}' was found in the "
+                    "claim; check that it states a real work reason"
+                )
+        elif _purpose_request(item) not in outcome.missing:
+            ctx.warn(f"{PURPOSE_ADVISORY}no clear work purpose was quoted for '{name}'")
+
+
 # --- Ordered evaluation -------------------------------------------------------
 
 Check = Callable[[_Context], "_Settled | str"]
@@ -1132,6 +1203,7 @@ def evaluate(claim: Claim, facts: Facts, records: Records) -> Evaluation:
     validate_facts(claim, facts)
     ctx = _Context(claim, facts, records)
     step, name, outcome, trace = _run_checks(ctx)
+    _note_purposes(ctx, outcome)
 
     refs = set(outcome.refs)
     if step <= _LAST_STEP_CITING_PRECEDENCE:

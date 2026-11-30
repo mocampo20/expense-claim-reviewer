@@ -1113,3 +1113,121 @@ application only recommends an escalation. No existing rule covered this.
   tests, all passed. `python -m unittest discover -s tests -t .`, run once, ran
   698 tests: 697 passed, 0 failed, 1 skipped.
 - No mutation testing, live request or `.env` access.
+
+## Increment 9A: Streamlit interface
+
+### Install and launch (Windows PowerShell, from the project folder)
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+Open http://127.0.0.1:8501. On a first launch Streamlit may ask for an email
+address; press Enter to skip it. If pip reports `CERTIFICATE_VERIFY_FAILED`, add
+`--use-feature=truststore` after `pip`, which uses the Windows certificate store
+and keeps verification on. `streamlit==1.65.0` is the one new pin; the earlier
+pins did not change.
+
+### Parts
+
+- `app.py`: presentation only. `expense_reviewer/ui_service.py` (no Streamlit
+  import): reading, intake, and live requests.
+- Reused: `ClaimStore`, `DecisionStore`, `SupplementStore`; the CLI's intake
+  functions (`_canonical_employee`, `_not_in_future`, `_save_submission`, private
+  names imported as they are); `Claim` validation; `load_settings` and the
+  conflicting-variable check; `ReviewContext`, `run_review`, `run_follow_up`
+  (and with them the MCP servers, hooks, allow-list, `RunMonitor`, save gate,
+  audit log and sessions); `ToolTrace`; `load_policy_index`.
+- One backend change, in `agent.py`: `run_review` and `run_follow_up` take an
+  optional `progress` callback that receives `agent_started`, `verifying` and
+  `publishing`. By default it does nothing; the CLI does not pass it.
+- `.streamlit/config.toml`: bind to 127.0.0.1, no usage statistics, no file
+  watching (a reload could forget a running request), no error details, theme.
+
+### Runtime directory and navigation
+
+Data goes to the git-ignored `ui_runtime/`. `EXPENSE_UI_RUNTIME_DIR` chooses
+another directory; `results/` and `data/` are refused. To see claims and sessions
+made with the CLI's defaults, set it to the project folder before launching:
+`$env:EXPENSE_UI_RUNTIME_DIR = "."`.
+
+The sidebar has Dashboard, New Claim (also imports the samples on request),
+Claims & Review (details, decision and the review button) and AI Chat.
+
+### Live progress
+
+The agent runs on a worker thread, with its own event loop (Proactor on Windows,
+so that the SDK can start the CLI). The thread calls no Streamlit function, so a
+click or a page change cannot interrupt it. Each sanitized `ToolTrace` line is
+added to the request as the SDK message arrives, with the three phases from the
+new callback and the elapsed time. A fragment redraws every second. A tool called
+again after its last result failed is marked as another attempt; this is the
+only sign of recovery the host can observe. Model text, claim text, amounts and
+tool results are not in the events. The final state is one of: published,
+answered, answer withheld, verification failed, publication failed, execution
+failed. Costs are the SDK's estimates and are labelled as such.
+
+### Safeguards for API use
+
+- Only three widget callbacks start a request: Run AI Review, Reevaluate and a
+  chat message. Drawing a page starts nothing.
+- Review and reevaluation need a ticked confirmation, which one click uses up.
+- One request at a time per server process, shared by all browser tabs.
+- No retry. Budget, turn and time limits are the configured ones.
+- Claims & Review and AI Chat load the settings (including `.env`) to show the
+  limits and to check the session. The key is never displayed or asked for.
+- Untrusted text is shown as plain text, never as Markdown.
+
+### Manual validation (live; costs money; not run here)
+
+1. Launch with a valid `.env`. On New Claim, import the samples. The Dashboard
+   should show them as pending, with USD 0.00 recommended.
+2. On Claims & Review, select a claim, check the budget, tick the box and run.
+   Check that events and elapsed time advance before the run ends, that the final
+   state and cost appear, and that the decision matches `results/<id>.json` in
+   decision, amount, references, flags and target (wording may differ).
+3. Change pages and refresh during a run: only one request must exist.
+4. On AI Chat, ask a question. Stop the server (Ctrl+C), start it again and ask
+   a question that depends on the first answer.
+5. For a claim that needs information, add it, confirm, tick and reevaluate. The
+   revision should increase only after publication.
+6. Run `git status`: nothing under `results/` or `data/` may have changed.
+
+### Limitations
+
+- Not verified against the live API: the event timing and content of the real
+  CLI, including its `inbox` MCP process when started from the UI.
+- No authentication. Anyone who can use this computer's loopback address can use
+  the app. Launch options can override the local-only configuration.
+- One live request at a time. During it, AI Chat shows only its progress. Two
+  servers, or a server and the CLI, are not coordinated; the backend still
+  refuses conflicting revisions and session moves.
+- No cancel button. A run ends by itself or at the time limit. Stopping the
+  server during a run is untested; the worker thread is not a daemon, so exit is
+  expected to wait for it.
+- Traces and chat messages are kept in server memory and are not redisplayed
+  after a restart. The SDK transcript still holds the conversation.
+- Progress parsing depends on the line format of `ToolTrace`.
+- The form offers only currencies with an exchange rate; the CLI and imports
+  still accept others, with a warning. Category is free text.
+- The amount widget produces a float. It is converted without rounding, and a
+  test sets 10.555 and sees it refused; typing such a value in a browser was not
+  checked.
+- No session adoption in the UI; use the CLI's `chat --adopt-review-session`.
+- AI Chat was not inspected visually.
+
+### Tests
+
+- 12 tests in `tests/test_ui.py` use Streamlit's `AppTest`. The environment is
+  replaced, `.env` points to a missing file, and the existing fake CLI or a mock
+  plays every run.
+- Run on 2026-11-30, Windows 11, Python 3.10.11:
+  `python -m unittest discover -s tests -t .`, run once after the final code
+  change, ran 710 tests: 709 passed, 0 failed, 1 skipped. No mutation testing.
+- Headless Edge against a local server, from scratch scripts that are not in the
+  repository: Dashboard and New Claim rendered; with a slowed fake CLI, the event
+  lines grew during the run with no interaction after the click. This found two
+  display faults, now fixed (the result was hidden on another tab; a running
+  panel showed a completion mark).
+- No live model request was made and the real `.env` was not opened.

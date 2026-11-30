@@ -543,6 +543,7 @@ async def _converse(
     transport: Transport | None,
     show: Callable[[str], object],
     cancel: CancelRequest,
+    progress: Callable[[str], object],
 ) -> _Conversation:
     """One connection, one query, no retry; then disconnect and verify."""
     monitor = RunMonitor(hooks, settings)
@@ -575,6 +576,7 @@ async def _converse(
                     await client.connect()
                     query_sent = True
                     await client.query(prompt)
+                    progress("agent_started")
                     consistent = await receive()
         except Exception as error:
             errors += _describe_error(error)
@@ -609,6 +611,7 @@ async def _converse(
                 errors += _describe_error(error)
 
     # Only now: no hook or tool can run any more.
+    progress("verifying")
     report = monitor.verify()
     usage = RunUsage.from_result(monitor.result)
     return _Conversation(monitor, report, usage, errors, timed_out, query_sent)
@@ -655,6 +658,7 @@ async def run_review(
     show: Callable[[str], object] = lambda _line: None,
     cancel: CancelRequest | None = None,
     environ: Mapping[str, str] | None = None,
+    progress: Callable[[str], object] = lambda _phase: None,
 ) -> ReviewOutcome:
     """Run one review: one connection, one query, no retry.
 
@@ -662,7 +666,8 @@ async def run_review(
     client has disconnected and the run has been verified; a run that ends any
     other way writes nothing to the outbox. A published review then becomes the
     claim's session for follow-ups. ``transport`` replaces the CLI in tests.
-    ``show`` receives sanitized trace lines.
+    ``show`` receives sanitized trace lines, and ``progress`` the fixed phase
+    codes ``agent_started``, ``verifying`` and ``publishing``, for display only.
 
     Raises ConfigError before anything is started. If this task is cancelled
     from outside, the client is disconnected and nothing is published.
@@ -674,7 +679,7 @@ async def run_review(
     context.start_run()
     run = await _converse(
         settings, hooks, options, review_prompt(context.claim_id),
-        transport=transport, show=show, cancel=cancel,
+        transport=transport, show=show, cancel=cancel, progress=progress,
     )
     status, details = run.classify(cancel.requested)
     if status is not None:
@@ -683,6 +688,7 @@ async def run_review(
     # No await from here on, so asyncio cannot interrupt the publication.
     cancel.committing = True
     try:
+        progress("publishing")
         outcome = _publish(context, settings, hooks, run, cancel)
         if not outcome.reviewed:
             return outcome
@@ -728,6 +734,7 @@ async def run_follow_up(
     show: Callable[[str], object] = lambda _line: None,
     cancel: CancelRequest | None = None,
     environ: Mapping[str, str] | None = None,
+    progress: Callable[[str], object] = lambda _phase: None,
 ) -> ReviewOutcome:
     """One follow-up turn that resumes the claim's session. One query, no retry.
 
@@ -766,7 +773,7 @@ async def run_follow_up(
         raise ConfigError("the audit log cannot be written")
     run = await _converse(
         settings, hooks, options, prompt,
-        transport=transport, show=show, cancel=cancel,
+        transport=transport, show=show, cancel=cancel, progress=progress,
     )
     status, details = run.classify(cancel.requested, needs_decision=reevaluating)
 
@@ -803,6 +810,7 @@ async def run_follow_up(
 
     cancel.committing = True
     try:
+        progress("publishing")
         outcome = _publish(
             context, settings, hooks, run, cancel,
             before=lambda: sessions.require_head(context.paths, parent),

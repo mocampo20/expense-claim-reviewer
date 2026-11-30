@@ -1,0 +1,28 @@
+[server]
+# Local use only: there is no authentication.
+address = "127.0.0.1"
+# A reload would forget which live request is running and could allow a second.
+fileWatcherType = "none"
+runOnSave = false
+
+[browser]
+serverAddress = "127.0.0.1"
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#1f4e79"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f1f4f8"
+textColor = "#17212f"
+
+[theme.sidebar]
+primaryColor = "#8ab8e6"
+backgroundColor = "#0f2a47"
+secondaryBackgroundColor = "#1c3d61"
+codeBackgroundColor = "#1c3d61"
+textColor = "#ffffff"
