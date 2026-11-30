@@ -332,6 +332,19 @@ class DecisionStore:
             raise mismatch
         return latest
 
+    def load_current(self, claim_id: str) -> tuple[int, Any, dict[str, Any]] | None:
+        """Return (revision, deliverable, record), or None if nothing is saved.
+
+        Raises InconsistentDecision or another StorageError, never a partial result.
+        """
+        revision = self.current_revision(claim_id)
+        if revision == 0:
+            return None
+        deliverable, records = self._locations(claim_id)
+        content = read_json(deliverable)
+        record = read_json(_resolve_inside(records, f"r{revision}.json"))
+        return revision, content, record
+
     def write(
         self,
         claim_id: str,

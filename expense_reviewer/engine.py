@@ -211,6 +211,64 @@ def validate_facts(claim: Claim, facts: Facts) -> None:
     _check_consistency(claim, facts)
 
 
+# --- Record lookups, also used by the review tools ----------------------------
+
+
+def cited_reference(claim: Claim) -> tuple[str | None, str | None]:
+    """The pre-approval the claim cites (B6), with a reviewer warning or None.
+
+    It is the claim's field, or else exactly one id in the description.
+    """
+    supplied = (claim.pre_approval or "").strip()
+    mentioned = sorted(
+        {m.upper() for m in _PREAPPROVAL_ID.findall(claim.description)}
+    )
+    if supplied:
+        if any(reference != supplied.upper() for reference in mentioned):
+            return supplied, (
+                "the description mentions a different pre-approval from the "
+                "claim field; only the field was tested"
+            )
+        return supplied, None
+    if len(mentioned) > 1:
+        return None, "the description mentions several pre-approvals; none was assumed"
+    return (mentioned[0] if mentioned else None), None
+
+
+def same_vendor_same_day(claim: Claim, records: Records) -> list[PastClaim]:
+    """The employee's own past claims at this vendor on this date (B3, B4)."""
+    vendor = normalize_name(claim.vendor)
+    return [
+        past
+        for past in records.claims_on(claim.employee, claim.expense_date)
+        if normalize_name(past.vendor) == vendor
+    ]
+
+
+def find_duplicates(claim: Claim, records: Records) -> list[PastClaim]:
+    """Same employee, vendor, date, amount and own currency (EX-205, EX-206)."""
+    currency = normalize_currency(claim.currency)
+    return [
+        past
+        for past in same_vendor_same_day(claim, records)
+        if past.amount == claim.amount
+        and normalize_currency(past.currency) == currency
+    ]
+
+
+def past_amounts_usd(
+    history: list[PastClaim], records: Records
+) -> list[Decimal] | None:
+    """Each past claim in USD; None if any currency has no rate."""
+    amounts = []
+    for past in history:
+        rate = records.rate(past.currency)
+        if rate is None:
+            return None
+        amounts.append(convert_to_usd(past.amount, rate))
+    return amounts
+
+
 # --- Evaluation state ---------------------------------------------------------
 
 
@@ -270,14 +328,7 @@ class _Context:
 
     @cached_property
     def vendor_day_history(self) -> list[PastClaim]:
-        vendor = normalize_name(self.claim.vendor)
-        return [
-            past
-            for past in self.records.claims_on(
-                self.claim.employee, self.claim.expense_date
-            )
-            if normalize_name(past.vendor) == vendor
-        ]
+        return same_vendor_same_day(self.claim, self.records)
 
     @property
     def vendor_day_is_foreign(self) -> bool:
@@ -288,13 +339,9 @@ class _Context:
 
     def vendor_day_amounts(self) -> list[Decimal] | None:
         """This claim, then each past claim, in USD; None if any has no rate."""
-        amounts = [self.claim_total_usd()]
-        for past in self.vendor_day_history:
-            rate = self.records.rate(past.currency)
-            amounts.append(
-                None if rate is None else convert_to_usd(past.amount, rate)
-            )
-        return None if None in amounts else amounts
+        own = self.claim_total_usd()
+        past = past_amounts_usd(self.vendor_day_history, self.records)
+        return None if own is None or past is None else [own, *past]
 
     @cached_property
     def vendor_day_total(self) -> Decimal | None:
@@ -305,23 +352,10 @@ class _Context:
 
     @cached_property
     def cited_reference(self) -> str | None:
-        """The claim's field, or else exactly one id in the description."""
-        supplied = (self.claim.pre_approval or "").strip()
-        mentioned = sorted(
-            {m.upper() for m in _PREAPPROVAL_ID.findall(self.claim.description)}
-        )
-        if supplied:
-            if any(reference != supplied.upper() for reference in mentioned):
-                self.warn(
-                    "the description mentions a different pre-approval from the "
-                    "claim field; only the field was tested"
-                )
-            return supplied
-        if len(mentioned) > 1:
-            self.warn(
-                "the description mentions several pre-approvals; none was assumed"
-            )
-        return mentioned[0] if len(mentioned) == 1 else None
+        reference, warning = cited_reference(self.claim)
+        if warning is not None:
+            self.warn(warning)
+        return reference
 
     def approval_problem(self, kind: str, amount_usd: Decimal | None) -> str | None:
         """Why the cited reference is not valid for ``kind``, or None if it is.
@@ -418,8 +452,7 @@ def _check_duplicate(ctx: _Context) -> _Settled | str:
         if past.amount == claim.amount
         and normalize_currency(past.currency) == currency
     ]
-    vendor = normalize_name(claim.vendor)
-    matches = [p for p in same_money if normalize_name(p.vendor) == vendor]
+    matches = find_duplicates(claim, ctx.records)
     if matches:
         ids = ", ".join(past.id for past in matches)
         return _Settled(

@@ -1,7 +1,8 @@
 # Expense Claim Reviewer: Architecture
 
-Status: design document. Increments 1 to 3 (intake, policy engine and save gate)
-are implemented; see `implementation_notes.md`. The rest is proposed.
+Status: design document. Increments 1 to 4 (intake, policy engine, save gate and
+both MCP servers) are implemented; see `implementation_notes.md`. The rest is
+proposed. No live agent has run.
 
 Baseline: Windows, Python 3.10.11, `claude-agent-sdk` 0.2.189 (bundled Claude
 Code CLI 2.1.332), `mcp` 2.3.0 (installed as an SDK dependency).
@@ -96,6 +97,8 @@ expense-claim-reviewer/
     save_gate.py              # reload, re-evaluate, check, persist
     review_server.py          # in-process MCP server
     inbox_server.py           # external stdio MCP server (own process)
+    review_context.py         # host-owned binding, execution ledger, limits
+    tool_errors.py            # error envelope shared by both servers
     hooks.py                  # PreToolUse guard, audit hooks
     sessions.py               # claim-to-session mapping
     agent.py                  # SDK options, review and chat loops
@@ -344,7 +347,15 @@ Common error contract: never raise to the model. Return `is_error` with
 
 Messages must not include stack traces, file paths, secrets or another
 employee's data. All tools require `claim_id` where shown and reject an id that
-is not the session's claim.
+is not the session's claim (`CLAIM_NOT_AUTHORIZED`, with the same answer whether
+or not that claim exists). Successful results are `{"ok": true, ...}` as JSON
+text; money is a decimal string. Every `review` claim tool also refuses with
+`CLAIM_CHANGED` if the stored claim's employee is no longer the bound one.
+
+**One exception to the contract.** The SDK validates `review` arguments against
+the input schema before the handler runs. Such a rejection is an error result with
+the SDK's own text (`Input validation error: ...`), not this envelope; nothing is
+recorded or counted for it. **[Confirmed by probe]**
 
 | # | Tool | Server |
 | --- | --- | --- |
@@ -404,7 +415,9 @@ It has no list, write or arbitrary-path capability.
 
 - **Responsibility:** Return the employee's own relevant past claims.
 - **Input:** `claim_id`.
-- **Output:** `{duplicates[], same_vendor_same_day[], same_vendor_same_day_total_usd}`.
+- **Output:** `{duplicates[], same_vendor_same_day[], same_vendor_same_day_total_usd,
+  total_includes_this_claim, warnings[]}`. The total includes the claim under
+  review.
 - **Errors:** Unknown currency yields `null` totals plus a warning. Other
   employees' claims are never returned.
 
@@ -421,7 +434,8 @@ It has no list, write or arbitrary-path capability.
   amounts. Read-only with respect to claims and decisions.
 - **Input:** `claim_id`, `claim_digest`, `facts`.
 - **Output:** the Evaluation, including the deciding check, the calculation and
-  what the reply must contain.
+  what the reply must contain, **without `review_warnings`**: they are for the
+  human reviewer and can mention another approval on the record (B6).
 - **Errors:** `STALE_OR_MISSING_DIGEST` (call `read_claim`), `EVIDENCE_REQUIRED`
   (lists lookups with no trusted execution record), `INVALID_FACTS` (field-level
   messages),
@@ -438,14 +452,18 @@ It has no list, write or arbitrary-path capability.
   (expected and received), `REPLY_REJECTED` (rule codes), `SAVE_LIMIT`,
   `WRITE_FAILED`. The implemented gate also returns codes for invalid or
   mismatched input, stale evaluations, tripwires, invariants and revision
-  conflicts (see `save_gate.py`). `SAVE_LIMIT`, the evidence preconditions and
-  the read-article check belong to the tool layer, not yet built.
+  conflicts (see `save_gate.py`). `SAVE_LIMIT`, `EVIDENCE_REQUIRED` and the
+  read-article check are enforced by the tool before it calls the gate.
+- **Save limit:** after 5 rejected attempts that reach the handler, or after one
+  successful save, further calls return `SAVE_LIMIT`. The expected revision is the
+  one captured when the review started.
 
 ### 5.9 `get_saved_decision`
 
 - **Responsibility:** Recover the current decision and calculation in follow-ups.
-- **Input:** `claim_id`. **Output:** deliverable plus the evaluation from its
-  internal record.
+- **Input:** `claim_id`. **Output:** `{revision, decision, evaluation}`: the
+  deliverable plus the evaluation from its internal record, without
+  `review_warnings`.
 - **Errors:** `NO_DECISION`, `DECISION_CORRUPT`.
 
 ### 5.10 `record_claim_update` (chat mode only)
@@ -481,13 +499,19 @@ It has no list, write or arbitrary-path capability.
 - In-process: schema violations and handler exceptions come back as error
   results. **[Confirmed by probe]** Exception text is passed to the model, so
   handlers must catch exceptions and return the safe envelope.
+- External: `MCPServer` silently drops unknown arguments and prefixes error text
+  with `Error executing tool <name>:`. **[Confirmed by probe and test]** The
+  server overrides the public `list_tools` and `call_tool` methods to publish
+  `additionalProperties: false`, refuse other arguments and return the envelope
+  alone.
 - External: `mcp` 2.x renamed `FastMCP` to `MCPServer`; the old import fails.
   **[Confirmed]** An unexpected exception becomes the unhelpful message "Error
   executing tool ...". **[Confirmed by probe]** Expected failures must therefore
   raise `mcp.server.mcpserver.exceptions.ToolError`, whose message is passed to
   the model (with a tool-name prefix). **[Confirmed in source]**
 - Launch: `sys.executable -m expense_reviewer.inbox_server`, with `PYTHONPATH`,
-  the inbox path and the bound claim id as environment variables. The server
+  `REVIEW_RUNTIME_DIR` (the directory containing `inbox/`, so that a redirected
+  inbox can be detected) and `REVIEW_CLAIM_ID` as environment variables. The server
   itself refuses any other id, so isolation does not depend on the hook alone.
   Never write logs to stdout, which carries the protocol.
 - The MCP configuration, including `env`, goes on the CLI command line.
@@ -566,6 +590,23 @@ obtained. Evidence comes from a host-owned **execution ledger** in
   reports the review as successful. A mismatch marks the saved decision as
   unverified and the review as failed.
 - The `init` message must show both MCP servers connected.
+
+**Implemented so far (increment 4): host-level evidence only.** The items above
+and the hook are the design. `review_context.py` holds the ledger in memory. Each
+entry has `session_id, claim_id, tool_name, result_digest, claim_digest, source,
+tool_use_id, time`:
+
+- `in_process_handler`: written by the `review` server after a handler succeeds.
+  The SDK gives handlers no tool-use id.
+- `external_result`: `ReviewContext.record_inbox_result` accepts a `read_claim`
+  result only if it is not an error and equals what the server returns for the
+  claim now on disk. **Nothing calls it automatically yet**, so a live agent
+  would receive `EVIDENCE_REQUIRED` until the hook is connected (fail closed).
+- Employee and related-claim lookups carry the claim digest, so changed claim
+  content makes them stale.
+
+Hook and message-stream evidence, the `init` check and persistence in
+`sessions/<claim_id>.json` are not implemented (increments 5 to 7).
 
 The model has no tool that writes the ledger, so quoting or guessing a digest is
 insufficient. Missing, malformed or unrecognized hook results fail closed with
@@ -886,7 +927,9 @@ Hand-derived expected outcomes (amounts checked with Decimal; not reference answ
 
 **Confirmed** from installed source, or where noted by a local probe:
 
-- `create_sdk_mcp_server`, `@tool` with JSON Schema; error results (probe).
+- `create_sdk_mcp_server`, `@tool` with JSON Schema; error results (probe). Its
+  `instance` is an `mcp.server.Server` that an MCP client can call locally, and
+  the SDK's control bridge dispatches to it (tests, no model).
 - stdio MCP server with `mcp` 2.3.0 on this Windows environment (probe with the MCP
   client, not yet launched by the Claude CLI).
 - Options named in section 4.5, `session_id`, `resume`, hook matchers and

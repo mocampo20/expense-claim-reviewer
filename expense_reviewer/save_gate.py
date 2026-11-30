@@ -6,11 +6,12 @@ flags, references, target and reason written to the outbox come from the fresh
 result; only the reply text comes from the proposal.
 
 Trust boundary: ``proposal`` is untrusted, normally model output. ``claim_id``,
-``facts``, ``evaluation`` and ``expected_revision`` must come from the host: the
-claim the session is bound to, and what the host recorded when it evaluated.
-The recorded evaluation is used only to detect staleness, never as a source of
-values. The gate cannot prove how the facts were obtained; the execution ledger
-that will do so (architecture section 6.1) is not implemented yet.
+``facts``, ``evaluation``, ``expected_revision`` and ``host_warnings`` must come
+from the host: the claim the session is bound to, and what the host recorded when
+it evaluated. The recorded evaluation is used only to detect staleness, never as
+a source of values. The gate itself does not check how the facts were obtained;
+the ``save_decision`` tool enforces the evidence preconditions before calling it
+(``review_context.py``).
 """
 
 from collections.abc import Callable
@@ -107,6 +108,7 @@ class SaveGate:
         proposal: object,
         *,
         expected_revision: int,
+        host_warnings: tuple[str, ...] = (),
     ) -> SavedDecision:
         """Validate ``proposal`` and save it, or raise GateError and save nothing."""
         claim = self._load_claim(claim_id)
@@ -172,7 +174,11 @@ class SaveGate:
         except ValidationError as error:
             raise GateError("INVARIANT_VIOLATED", describe_errors(error)) from None
 
-        warnings = (*authoritative.review_warnings, *tripwire_warnings)
+        warnings = (
+            *authoritative.review_warnings,
+            *tripwire_warnings,
+            *host_warnings,
+        )
         record = {
             "saved_at": format_timestamp(self._clock()),
             "evaluation": authoritative.model_dump(mode="json"),

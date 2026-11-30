@@ -336,3 +336,126 @@ In a scratch copy, 22 deliberate defects in the gate, validators and decision
 storage were planted one at a time; the new tests failed for every one. This was
 run before the last two reply patterns were added. The replies and facts used in
 tests were written by hand with the rules known; no model has produced either.
+
+## Increment 4: MCP servers (R4)
+
+No agent loop, review command, hook or model call was added.
+
+| Module | Responsibility |
+| --- | --- |
+| `inbox_server.py` | External stdio server with one tool, `read_claim`; its launch settings. |
+| `review_server.py` | In-process server with eight tools, built per review. |
+| `review_context.py` | Claim and employee binding, execution ledger, limits. |
+| `tool_errors.py` | The shared error envelope. |
+
+```python
+context = ReviewContext.start(paths, claim_id)      # captures the revision
+review = build_review_server(context)               # mcp_servers["review"]
+inbox = stdio_config(paths, claim_id)               # mcp_servers["inbox"]
+context.record_inbox_result(text, is_error=False)   # later: from a hook
+```
+
+Verified against `claude-agent-sdk` 0.2.189 (`tool`, `create_sdk_mcp_server`,
+`ToolAnnotations`) and `mcp` 2.3.0 (`MCPServer`, `ToolError`, `Client`,
+`ClientSession`, `stdio_client`). No dependency was installed or changed.
+
+Changes to earlier code, made so that the tools reuse it:
+
+- `engine.py`: `cited_reference`, `same_vendor_same_day`, `find_duplicates` and
+  `past_amounts_usd` are public functions that the engine itself calls. No rule
+  or amount changed.
+- `storage.py`: `DecisionStore.load_current` reads the current decision.
+- `save_gate.py`: optional `host_warnings` are added to the reviewer warnings.
+
+### Evidence and limits
+
+| To call | The ledger must show, in this review |
+| --- | --- |
+| `evaluate_claim` | `read_claim` of the current digest; EX-200 and one of EX-201 to EX-206; employee record and related claims for the current claim content |
+| `save_decision` | The same, again; every article in the evaluation's `policy_refs`; the latest recorded evaluation |
+
+- This is **host-level evidence**: a handler succeeded, or the host accepted a
+  `read_claim` result matching the disk. It does not show that the SDK
+  conversation made or saw the call.
+- **Nothing connects `record_inbox_result` to the SDK yet.** Until the hook
+  exists, a live agent could not evaluate or save.
+- Limits: 4 successful evaluations; 5 rejected saves; 1 successful save. A
+  rejected save is any failed call that reaches the handler, except
+  `SAVE_LIMIT`. The one-successful-save rule makes explicit what the fixed
+  expected revision already implies.
+
+### Choices and deviations
+
+1. `review_warnings` are withheld from `evaluate_claim` and `get_saved_decision`.
+   Section 5.7 says the whole Evaluation, but one warning reveals that another
+   approval exists (B6).
+2. A warning is saved for the reviewer when item kinds or amounts change between
+   evaluations (section 7.1).
+3. The ledger and evaluations are in memory, not in `sessions/<claim_id>.json`.
+4. `find_related_claims` also returns `total_includes_this_claim` and `warnings`.
+5. The inbox server receives the runtime directory, not the inbox path, so that a
+   redirected inbox can be refused.
+6. SDK schema rejections do not use the error envelope (section 5).
+7. `evaluate_claim` runs the injection and tripwire checks, as section 7 asked.
+
+### Not verifiable without a live agent
+
+| Item | Open question |
+| --- | --- |
+| V1, V2 | Are the tools directly visible, and do the qualified names work in `allowed_tools`? |
+| V6 | Does the Claude CLI launch the stdio server on Windows with these settings? |
+| V7, V11 | Which hook fires for an error, what does the result look like, and does it fire before the next call? `record_inbox_result` takes plain text and an error flag so that a hook adapter can supply them. |
+| Security | Does the blank `ANTHROPIC_API_KEY` override what the stdio server inherits? Only the configured value is tested. |
+| Schemas | Do the CLI and API accept the nested `facts` schema (nullable type lists), and can a model fill it in reliably? |
+| Behaviour | Can a model recover from the errors, given the SDK-worded schema rejections too? |
+
+Local tests use a real MCP handshake: over stdio pipes to a subprocess for
+`inbox`, and over an in-memory connection for `review`. One test also uses the
+SDK's private control bridge, the route CLI messages take; it may break on an SDK
+upgrade.
+
+### Open risks
+
+| Risk | State after this increment |
+| --- | --- |
+| Incorrect fact classification | **Open.** A misread kind or detail still gives a consistently wrong decision; a tripwire note can explain away a real prohibited item. New: a reviewer warning when classifications change within one review. It does not catch a first answer that is wrong. |
+| Meal cap duplication | **Open, unchanged.** One meal split into several items gets the limit more than once. Only a reviewer warning, which the model does not see. |
+| Injection detection | **Open.** Narrow English patterns; any claim quote satisfies `injection_quote`. Now also applied at evaluation. Claim text still reaches the model; vendor names, item descriptions and evaluation text in other tool results carry no untrusted notice. |
+| Reply validation | **Open, unchanged.** Paraphrased hard-stop violations pass (increment 3). A person must read every reply. Follow-up screening is not wired up. |
+| Interrupted persistence | **Open, unchanged.** A crash between the two writes blocks the claim: a new review cannot start (`DECISION_INCONSISTENT`) and there is no repair command. |
+
+Other limitations:
+
+- Limits belong to one `ReviewContext`. A new one starts with new budgets, so the
+  later orchestrator must control how often it creates them. A cumulative cost
+  limit does not exist yet.
+- Failed evaluations and SDK schema rejections are not counted; only the future
+  turn limit will bound them.
+- Reference data changed during a review does not make earlier lookups stale. The
+  save gate notices only if the evaluation result changes.
+- Evidence shows that a lookup ran, not that the model understood it.
+- The employee binding compares the name stored in the claim.
+- A hard link placed in the inbox cannot be detected; the claim id must still match.
+- Handlers do file work synchronously, so a locked file briefly blocks the event
+  loop.
+- Ledger protection is against the model and claim text, not against other code in
+  the process or anyone who can edit local files.
+- Amendments, `record_claim_update`, hooks, SDK options, sessions and the review
+  command are not implemented.
+
+### Test results
+
+Run on 2026-11-30, Windows 11, Python 3.10.11: 356 tests (277 earlier, 79 new),
+355 passed, 0 failed, 1 skipped (the symbolic-link test). The redirected-inbox
+test uses a junction and did run. No API call was made.
+
+In a scratch copy, 20 safeguards in the two servers and the review context were
+disabled one at a time; the new tests failed for every one. Facts and replies were
+written by hand with the rules known.
+
+Run the server tests alone, without an API key:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_inbox_server -v
+.\.venv\Scripts\python.exe -m unittest tests.test_review_server tests.test_review_workflow -v
+```
