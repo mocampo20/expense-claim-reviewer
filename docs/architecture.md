@@ -1,0 +1,887 @@
+# Expense Claim Reviewer: Architecture
+
+Status: proposed design. No application code exists yet.
+
+Baseline: Windows, Python 3.10.11, `claude-agent-sdk` 0.2.189 (bundled Claude
+Code CLI 2.1.332), `mcp` 2.3.0 (installed as an SDK dependency).
+
+Labels used throughout:
+
+| Label | Meaning |
+| --- | --- |
+| **[Policy]** | Stated explicitly in `data/expense_policy.md` or `data/kb/`. |
+| **[Interpretation]** | Our reading where the policy is silent, ambiguous or contradictory. Not a policy requirement. |
+| **[Confirmed]** | Verified in the installed SDK/MCP source or by a local probe with no API call. |
+| **[Verify]** | Assumption to test during implementation. |
+
+---
+
+## 1. Summary
+
+A command-line Python application saves each claim as a JSON file. A Claude
+agent reviews it by calling tools, then saves a recommended decision. The core
+principle is a division of labour:
+
+| Owner | Responsibility |
+| --- | --- |
+| **Model** | Chooses tools, finds the relevant articles, turns the free-text story into structured facts ("this item is a gym membership", "four named attendees", "wine is $96.00 of this bill"), drafts the reply, answers follow-ups. |
+| **Code** | Reads records, matches duplicates, computes dates and money, runs the ordered checks, decides which outcome those checks produce, and refuses to save anything else. |
+
+The model never performs arithmetic that matters and never supplies a fact that
+the records already hold. Code does not interpret free text, beyond the narrow
+pattern checks in section 7 and reading a pre-approval number (B6).
+
+```mermaid
+flowchart LR
+  U[User] --> CLI[CLI]
+  CLI -->|save claim| IN[(inbox/)]
+  CLI --> ORCH[Orchestrator<br/>ClaudeSDKClient]
+  ORCH <--> M[Claude model]
+  ORCH --> HK[Hooks:<br/>guard + audit]
+  HK --> LOG[(logs/audit)]
+  M -->|stdio MCP| EXT[inbox server<br/>separate process]
+  EXT --> IN
+  M -->|in-process MCP| REV[review server]
+  REV --> KB[(data/ policy + records)]
+  REV --> ENG[Policy engine<br/>Decimal]
+  REV --> VAL[Decision + reply<br/>validators]
+  VAL -->|only if valid| OUT[(outbox/)]
+  ORCH <--> SES[(sessions/)]
+```
+
+Data flow of one review:
+
+1. `submit` or `import` validates the claim and writes `inbox/<id>.json`.
+2. The orchestrator writes the session record, then starts the agent with the id.
+3. The model calls `read_claim`, policy searches/reads, `get_employee_record` and
+   `find_related_claims` in any order. Hooks audit each call.
+4. The model calls `evaluate_claim` with its extracted facts. Code validates them,
+   applies the ordered checks and returns an evaluation.
+5. The model drafts the reply and calls `save_decision`. Code recomputes, validates
+   and writes `outbox/<id>.json` plus a separate internal record, or returns an error the model can correct.
+6. The CLI displays the **saved file**, not the model's description of it.
+
+The assistant **only recommends**. No tool can pay, email, message or contact
+anyone, so those actions are impossible rather than merely discouraged.
+
+## 2. Requirements traceability
+
+| Requirement | Components | Observable evidence |
+| --- | --- | --- |
+| **R1 Intake** | `cli.py`, `models.py`, `storage.py` | One file per claim in `inbox/<claim_id>.json`, present after a restart. |
+| **R2 Agent loop** | `agent.py`, both MCP servers, `engine.py` | Live tool trace on screen, `logs/audit/<claim_id>.jsonl`, `outbox/<claim_id>.json` with the seven policy fields. |
+| **R3 Sessions** | `sessions.py`, `agent.py`, `record_claim_update` | Genuine SDK resume after a full restart (section 8.1); decision revisions are kept. Reconstruction alone does not satisfy R3. |
+| **R4 Tools and MCP** | `review_server.py` (in-process), `inbox_server.py` (stdio) | Both server types are used in every review. |
+| **R5 Guardrails** | `hooks.py`, `agent.py` options, execution ledger | Exact allow-list, guard and audit hooks, turn/spend/time limits, hostile-text tests. |
+| **R6 Policy compliance** | `engine.py`, `validators.py` | Ordered check trace; save gate refuses non-matching decisions and hard-stop violations. |
+
+## 3. Proposed project structure
+
+```text
+expense-claim-reviewer/
+  data/                       # original inputs, read-only
+  expense_reviewer/
+    __main__.py               # python -m expense_reviewer
+    cli.py                    # commands, prompts, rendering
+    config.py                 # paths, limits, model, minimal .env loader
+    models.py                 # schemas: Claim, Facts, Evaluation, Decision
+    storage.py                # inbox/outbox/session files, atomic writes
+    records.py                # employees, past claims, FX (read-only)
+    policy_index.py           # article loading and keyword search
+    money.py                  # Decimal parsing, conversion, rounding
+    engine.py                 # ordered checks and amounts (pure functions)
+    validators.py             # decision gate, reply and hard-stop rules
+    review_server.py          # in-process MCP server
+    inbox_server.py           # external stdio MCP server (own process)
+    hooks.py                  # PreToolUse guard, audit hooks
+    sessions.py               # claim-to-session mapping
+    agent.py                  # SDK options, review and chat loops
+    prompts.py                # short system prompt
+  tests/                      # standard-library unittest
+  inbox/  outbox/             # runtime data, must be git-ignored
+  sessions/  logs/            # runtime data, git-ignored
+  results/  evidence/         # deliverables, sanitized then copied
+  docs/
+```
+
+Dependency direction: `cli -> agent -> servers/hooks -> engine/validators ->
+records/money/models`. `engine.py`, `money.py` and `validators.py` import
+neither the SDK nor MCP, so most tests need no model.
+
+Dependencies: no new packages. `mcp` and `pydantic` are already installed
+transitively but will be imported directly, so they should be pinned in
+`requirements.txt` when first used. Tests use `unittest`; `.env` is parsed by a
+few lines in `config.py`.
+
+## 4. Components
+
+### 4.1 CLI and claim intake
+
+| Command | Purpose |
+| --- | --- |
+| `submit` | Prompts for the claim fields, validates, saves, then offers to review. |
+| `import <file.json>` | Loads a claim or list of claims (samples and unseen claims), preserving `id` and `submitted_at`. |
+| `list` | Claim ids with review status. |
+| `review <claim_id>` | Runs the agent and shows the tool trace, decision and draft. |
+| `chat <claim_id>` | Follow-up conversation, resumable after restart. |
+| `show <claim_id>` / `trace <claim_id>` | Saved decision / tool-call log. |
+
+Intake rules:
+
+- Ids are generated by code as `CLM-<UTC date>-<random hex>`. Accepted ids match
+  `^CLM-[A-Z0-9-]{4,40}$`, which also prevents path traversal.
+- `submitted_at` is set from the clock in `submit`. Only `import` preserves a
+  supplied value; otherwise a claimant could back-date a late claim. Consequence:
+  `submit` with a 2026-02 expense date entered today is correctly a late claim.
+  Use `import` for the historical samples.
+- Amount must be a finite positive Decimal with at most two decimals. Dates are
+  ISO. `receipt` is `attached` or `missing`. Description length is capped.
+- Unknown employees, unsupported currencies and blank descriptions produce a
+  warning but are accepted: the review must handle them too.
+  Structurally invalid claims are refused.
+- Re-importing identical content is a no-op; the same id with different content
+  is refused.
+
+### 4.2 Schemas
+
+Pydantic models with `extra="forbid"` for our own inputs. Money is `Decimal`
+everywhere; JSON is read with `parse_float=Decimal`.
+
+**Claim**: `id, employee, submitted_at, expense_date, category, vendor, amount,
+currency, receipt, pre_approval, description`. These match `data/claims.json`.
+
+**Facts** (the only thing the model asserts; input to `evaluate_claim`):
+
+```text
+Facts
+  items[]: kind, description, amount (decimal string, claim currency),
+           quote (verbatim text supporting the classification), details
+  injection_quote: string | null
+  tripwire_notes[]: { term, quote, explanation }
+
+kind: business_meal | alcohol | client_entertainment | flight | hotel |
+      per_diem | ground_transport | airport_parking | equipment | software |
+      other | gym_wellness | groceries_household | fine_penalty |
+      gift_card_cash | personal_travel | family_entertainment
+```
+
+`details` by kind:
+
+| Kind | Details |
+| --- | --- |
+| `business_meal` | `meal_date`, `people_count`, `attendees[]`, `guest_organisation`, `business_purpose`, `alcohol` (`none`, `itemised`, `not_itemised`) |
+| `hotel` | `city`, `nights[]` as `{date, rate}` |
+| `per_diem` | `start`, `end`, `days`, `overnight` |
+| `flight` | `cabin`, `duration_hours` |
+| `airport_parking` | `days` |
+| others | none |
+
+Any detail the claim does not give is `null`; the model must not guess. An item
+`amount` may be `null` only when the claim does not itemise it: a prohibited item
+still settles step 1, and otherwise the missing breakdown is `needs_info` at step 5.
+
+**Evaluation** (engine output): `evaluation_id, claim_digest, settled_by,
+decision, approved_amount_usd, escalate_to, escalation_reason, flags,
+policy_refs, missing_items[], calculation_lines[], check_trace[],
+reply_requirements[], review_warnings[]`.
+
+**Decision deliverable** (`outbox/<claim_id>.json`, also the format of
+`results/`). For every decision except `escalate` it has exactly seven keys:
+
+```json
+{
+  "claim_id": "CLM-...",
+  "decision": "approve",
+  "approved_amount_usd": 0.00,
+  "policy_refs": ["EX-201"],
+  "flags": [],
+  "reply_to_employee": "...",
+  "escalate_to": "none"
+}
+```
+
+**Escalation reason.** **[Policy]** Field 7 is `escalate_to` "with a one-line reason
+whenever it is not `none`", but its allowed values are fixed and no key is named
+for the reason. **[Interpretation]** An escalation adds one companion key,
+`escalation_reason` (one non-empty line), immediately after `escalate_to`. It is
+part of field 7, not an eighth policy field. Other decisions must not contain it.
+This is a **deliberate, disclosed addition** to the key set, to be repeated in the
+README. Rejected alternatives: `"manager: reason"` (breaks the fixed values), an
+object in `escalate_to` (changes its type), and storing the reason only
+internally (omits required output). A strict seven-key reader may need to ignore
+this one key.
+
+**Internal review record** (`sessions/reviews/<claim_id>/r<N>.json`): a revision's
+deliverable and SHA-256, full evaluation, facts, amendments used, warnings,
+session id, model, timestamps and cost. It is never included in the deliverable or
+reply. Amounts become JSON numbers only when the deliverable is written, from a
+Decimal already quantized to cents.
+
+### 4.3 File persistence
+
+- Writes go to a temporary file in the same directory, then `os.replace`. New
+  claims use exclusive creation.
+- The repository is inside OneDrive, which can briefly lock files: retry
+  `PermissionError` a bounded number of times, then fail clearly.
+- Original claim files are never modified after intake. Follow-up corrections
+  are appended to `inbox/amendments/<claim_id>.jsonl`.
+- Save writes the internal record first and then replaces the deliverable. The
+  deliverable is authoritative; a hash mismatch with the latest record (for
+  example after a crash) is reported and must be resolved before another save.
+  Earlier revisions remain in `sessions/reviews/`.
+- `data/` is opened read-only. All paths are resolved and must stay inside their
+  expected directory.
+- One application process per claim is supported; save checks the expected
+  revision to prevent a lost update.
+
+### 4.4 Deterministic rules and money
+
+`engine.evaluate(claim, amendments, facts, records) -> Evaluation` is pure.
+
+- Conversion: `amount * Decimal(rate)`, rounded to cents with `ROUND_HALF_UP`.
+  FX metadata keys such as `_about` are not currencies.
+- Each line item (each night, for hotels) is converted and rounded, then
+  capped. The final total is clamped to the converted claim total, so rounding
+  can never recommend more than was claimed. **[Policy hard stop]**
+- Calculation lines record input, rate, cap and result so follow-ups can explain
+  an amount without recalculating.
+- Boundaries:
+
+| Rule **[Policy]** | Inclusive behaviour |
+| --- | --- |
+| Filing deadline | 60 days is on time; 61 is late. |
+| Receipt, general rule (EX-204) | 24.99 exempt; 25.00 required. Category-specific requirements apply at any amount (C4). |
+| Equipment | 149.99 no pre-approval; 150.00 to 1,000.00 pre-approval; 1,000.01 reject. |
+| Entertainment | 200.00 no pre-approval; 200.01 pre-approval. |
+| Split | Total must be over 150.00. |
+| Business class | Exactly 6.0 hours qualifies. |
+| Monthly cap | Exactly at the cap is allowed; one cent above escalates. |
+| Per-unit caps | 75/person, 220 or 320/night, 60/day, 25/day: the limit itself is allowed. |
+
+### 4.5 Agent orchestration
+
+One `ClaudeSDKClient` conversation per claim. The initial prompt contains **only
+the claim id and the task**, not claim text or policy text.
+
+Proposed `ClaudeAgentOptions`:
+
+| Option | Value | Why |
+| --- | --- | --- |
+| `tools` | `[]` | Removes all built-in tools (shell, files, web). **[Confirmed]** maps to `--tools ""`. |
+| `allowed_tools` | Exact `mcp__inbox__...` / `mcp__review__...` names | Auto-allow only ours. |
+| `disallowed_tools` | Bash, Read, Write, Edit, WebFetch, etc. | Defence in depth. |
+| `permission_mode` | `"dontAsk"` | Denies anything not pre-approved. |
+| `mcp_servers` + `strict_mcp_config` | Two servers, `True` | Ignores any other MCP configuration. |
+| `setting_sources` | `[]` | No user/project settings, hooks or CLAUDE.md. |
+| `skills`, `plugins`, `agents` | Empty | No extra capabilities. |
+| `verbatim_prompts` | `True` | Stops `@path` expansion and slash commands in follow-up text, which could otherwise read a local file. |
+| `hooks` | Section 7 | Guard and audit. |
+| `max_turns` / `max_budget_usd` | From configuration; **final values pending** | Bounded loop. Startup fails if unset or not positive. |
+| `cwd` | Fixed empty `sessions/workspace/` | Stable for resume and contains nothing to read. |
+| `env` | `CLAUDE_CONFIG_DIR=<project>/sessions/claude` | App-owned transcripts. |
+| `model` | From configuration; **final selection pending** (V10) | No hard-coded default. Candidates are compared against the test oracle for accuracy and cost. |
+
+Configuration names: `REVIEW_MODEL`, `REVIEW_MAX_TURNS`, `REVIEW_MAX_BUDGET_USD`
+and `REVIEW_CLAIM_BUDGET_USD`, documented in `.env.example` when implemented. The
+model used by the coding assistant to build this project is independent of the
+runtime agent model and implies nothing about its selection.
+
+The application adds a wall-clock timeout, at most 4 evaluations and 5 rejected
+saves per query, and a cumulative cost ceiling per claim kept in the session
+record. On the `init` system message it compares the reported tools and server
+status with the expected list and **aborts if anything differs**.
+
+A run succeeds only if `save_decision` succeeded during it. Limits, API errors
+and refusals are reported as "not reviewed"; code never invents a fallback
+decision.
+
+Keep the system prompt short. It is passed on the process command line
+**[Confirmed]**, which has a length limit on Windows, and R2 forbids pasting the
+policy anyway.
+
+### 4.6 Servers and other components
+
+In-process server `review`: `create_sdk_mcp_server`, built per session with a
+closure over the bound claim id (section 5). External server `inbox`: an
+`mcp.server.MCPServer` process started over stdio (section 5). Sessions: section
+8. Hooks: section 7. Tests: section 11.
+
+## 5. Agent tools
+
+Common error contract: never raise to the model. Return `is_error` with
+
+```json
+{"ok": false, "error": {"code": "CLAIM_NOT_FOUND", "message": "...", "hint": "..."}}
+```
+
+Messages must not include stack traces, file paths, secrets or another
+employee's data. All tools require `claim_id` where shown and reject an id that
+is not the session's claim.
+
+| # | Tool | Server |
+| --- | --- | --- |
+| 1 | `read_claim` | `inbox` (external stdio) |
+| 2 | `search_policy` | `review` (in-process) |
+| 3 | `read_policy_article` | `review` |
+| 4 | `get_employee_record` | `review` |
+| 5 | `find_related_claims` | `review` |
+| 6 | `convert_to_usd` | `review` |
+| 7 | `evaluate_claim` | `review` |
+| 8 | `save_decision` | `review` |
+| 9 | `get_saved_decision` | `review` |
+| 10 | `record_claim_update` | `review` (chat only) |
+
+### 5.1 `read_claim` (external stdio)
+
+- **Responsibility:** Read one claim and its amendments from the inbox.
+- **Input:** `claim_id: string`.
+- **Output:** `{claim, amendments[], claim_digest, notice}`. The free text sits
+  under `untrusted_description`; `notice` says it is data. `claim_digest` is the
+  SHA-256 of the canonical claim plus amendments. It detects stale data; it is
+  **not** proof of execution (section 6.1).
+- **Errors:** `INVALID_CLAIM_ID`, `CLAIM_NOT_FOUND`, `CLAIM_CORRUPT`.
+
+It has no list, write or arbitrary-path capability.
+
+### 5.2 `search_policy`
+
+- **Responsibility:** Rank articles by keyword overlap with title, tags, headings
+  and body. Seven short files need no vector database.
+- **Input:** `query: string` (1 to 200 characters).
+- **Output:** up to 4 `{article_id, title, tags, snippet}`. No full articles.
+- **Errors:** `EMPTY_QUERY`; no match returns all ids and titles with a hint.
+
+### 5.3 `read_policy_article`
+
+- **Responsibility:** Return one complete article.
+- **Input:** `article_id`: `EX-200` to `EX-206`.
+- **Output:** `{article_id, title, text}`.
+- **Errors:** `ARTICLE_NOT_FOUND` with valid ids. Ids map to a fixed index, never
+  to a path.
+
+### 5.4 `get_employee_record`
+
+- **Responsibility:** Return the record of **this claim's** employee.
+- **Input:** `claim_id`. No employee name parameter, so no directory browsing.
+- **Output:** `{found, first_name, grade, monthly_cap_usd, month_to_date_usd,
+  cited_preapproval: {id, on_record, type, max_usd} | null}`. Type and maximum are
+  `null` when the reference is not on this record. Other approvals on the record
+  are not returned, so the model cannot substitute one. Omits manager, notes, cost
+  centre and approver.
+- **Errors:** Unknown employee is a normal `{found: false}` result.
+
+### 5.5 `find_related_claims`
+
+- **Responsibility:** Return the employee's own relevant past claims.
+- **Input:** `claim_id`.
+- **Output:** `{duplicates[], same_vendor_same_day[], same_vendor_same_day_total_usd}`.
+- **Errors:** Unknown currency yields `null` totals plus a warning. Other
+  employees' claims are never returned.
+
+### 5.6 `convert_to_usd`
+
+- **Responsibility:** Exact conversion, mainly for explanations.
+- **Input:** `amount: decimal string`, `currency: string`.
+- **Output:** `{amount_usd, rate, currency}` as strings.
+- **Errors:** `INVALID_AMOUNT`, `UNSUPPORTED_CURRENCY` with the supported list.
+
+### 5.7 `evaluate_claim`
+
+- **Responsibility:** Validate the facts, run the ordered checks and compute
+  amounts. Read-only with respect to claims and decisions.
+- **Input:** `claim_id`, `claim_digest`, `facts`.
+- **Output:** the Evaluation, including the deciding check, the calculation and
+  what the reply must contain.
+- **Errors:** `STALE_OR_MISSING_DIGEST` (call `read_claim`), `EVIDENCE_REQUIRED`
+  (lists lookups with no trusted execution record), `INVALID_FACTS` (field-level
+  messages),
+  `QUOTE_NOT_IN_CLAIM`, `ITEMS_DO_NOT_SUM`, `TRIPWIRE_UNADDRESSED`,
+  `EVALUATION_LIMIT`.
+
+### 5.8 `save_decision`
+
+- **Responsibility:** The only write path to `outbox/`.
+- **Input:** `evaluation_id`, the seven fields, and `escalation_reason` only when
+  escalating. The amount is a decimal string.
+- **Output:** `{saved: true, revision}`.
+- **Errors:** `EVALUATION_NOT_LATEST`, `CLAIM_CHANGED`, `DECISION_MISMATCH`
+  (expected and received), `REPLY_REJECTED` (rule codes), `SAVE_LIMIT`,
+  `WRITE_FAILED`.
+
+### 5.9 `get_saved_decision`
+
+- **Responsibility:** Recover the current decision and calculation in follow-ups.
+- **Input:** `claim_id`. **Output:** deliverable plus the evaluation from its
+  internal record.
+- **Errors:** `NO_DECISION`, `DECISION_CORRUPT`.
+
+### 5.10 `record_claim_update` (chat mode only)
+
+- **Responsibility:** Record new information supplied by the CLI user.
+- **Input:** `claim_id`, `field`, `user_message_id`, `user_quote`, where `field` is
+  one of `receipt`, `pre_approval`, `attendees`, `business_purpose`,
+  `alcohol_itemised_amount`, `flight_cabin`, `flight_duration`,
+  `additional_details`. There is **no free `value` parameter**.
+- **Grounding:** Before sending a chat message to the model, the CLI stores the raw
+  user text under a host-generated id and tells the model that id. The handler
+  requires a message of this claim from the current chat and `user_quote` to be a
+  verbatim, non-empty substring of it. Claim text, tool results and assistant
+  messages can never be the source.
+- **Value:** Derived by code. Text fields store the quote itself; numbers and
+  pre-approval ids are parsed from it and must be unique. `flight_cabin` must
+  contain exactly one known cabin. `receipt` can only become `attached`. A short
+  answer such as "yes" cannot supply a value.
+- **Output:** `{recorded: true}` after the **CLI shows the field, derived value and
+  full source message and the user confirms**. Questions, hypotheticals or
+  negations ("if the receipt were attached") can match textually; confirmation is
+  the control for those. The new digest comes only from `read_claim`.
+- **Errors:** `FIELD_NOT_ALLOWED`, `NOT_GROUNDED_IN_USER_INPUT`, `AMBIGUOUS_VALUE`,
+  `USER_DECLINED`, `NOT_IN_CHAT_MODE`.
+- Stored amendment: field, value, quote, message id and confirmation time. Facts
+  may quote the claim or a confirmed amendment, with the source named.
+- Employee, amount, currency, vendor, dates and submission time cannot change;
+  they need a new claim. Amendment text is untrusted, and a pre-approval number
+  is still checked against the record.
+
+### 5.11 MCP server notes
+
+- In-process: schema violations and handler exceptions come back as error
+  results. **[Confirmed by probe]** Exception text is passed to the model, so
+  handlers must catch exceptions and return the safe envelope.
+- External: `mcp` 2.x renamed `FastMCP` to `MCPServer`; the old import fails.
+  **[Confirmed]** An unexpected exception becomes the unhelpful message "Error
+  executing tool ...". **[Confirmed by probe]** Expected failures must therefore
+  raise `mcp.server.mcpserver.exceptions.ToolError`, whose message is passed to
+  the model (with a tool-name prefix). **[Confirmed in source]**
+- Launch: `sys.executable -m expense_reviewer.inbox_server`, with `PYTHONPATH`,
+  the inbox path and the bound claim id as environment variables. The server
+  itself refuses any other id, so isolation does not depend on the hook alone.
+  Never write logs to stdout, which carries the protocol.
+- The MCP configuration, including `env`, goes on the CLI command line.
+  **[Confirmed]** Never put a secret in it.
+
+## 6. Policy order and a genuine agent loop
+
+The policy orders the **checks that settle a claim**, not the lookups that gather
+evidence. We separate the two.
+
+**The model is free to choose** which tools to call, how often and in which
+order: policy before claim, employee before policy, extra searches, re-evaluation
+after an error. There is no fixed script and no forced tool choice.
+
+**Code fixes the order** inside `evaluate_claim`. Its checks are an ordered tuple
+of functions returning either a settled outcome or "continue"; the first settled
+outcome stops the loop:
+
+| # | Check | Outcome |
+| --- | --- | --- |
+| 1 | Any EX-205 prohibited item, in whole or in part (A6); software (A2) | `reject` |
+| 2 | Duplicate | `reject` |
+| 3 | Late | `escalate` / `finance-controller` |
+| 4 | Split | `escalate` / `compliance` |
+| 5 | Documentation and pre-approval | `needs_info` (all missing items together); `reject` for equipment over $1,000 (A3) |
+| 6 | Amount: convert, remove category-specific exclusions (A6), cap | amount (`reject` if zero, A5) |
+| 7 | Monthly cap | `escalate` / `manager` |
+| 8 | Otherwise | `approve` |
+
+`check_trace` lists executed checks only, so an auditor can see that later checks
+did not affect the outcome. Flags come only from executed checks;
+`injection_attempt` is an independent observation.
+
+**EX-200 citation.** After an outcome is fixed at steps 1 to 4, a separate
+annotation asks whether any later check among steps 2 to 5 would have settled the
+claim differently (decision or target). If so, precedence was material and EX-200
+joins `policy_refs`. It is also cited when A6 chooses rejection over removing part
+of a mixed claim, and when EX-200's decision table supplies the outcome (A5). The
+annotation is side-effect free: it cannot change the decision, amount, flags, reply
+or check trace. **[Interpretation]** "Do not go on to later checks" governs the
+outcome, so this reference-only test is allowed.
+
+**Evidence preconditions** depend on state, not on call sequence. Evaluation
+needs a current `claim_digest` **and** execution records for `read_claim`, a read of
+EX-200, the employee record and related claims, plus at least one detailed
+article. Saving also requires that every article in `policy_refs` was read.
+
+**Why this is still an agent.** The model decides what each item really is, which
+documentation elements are present and what is missing, recovers from tool
+errors, and writes the reply. The trade-off is deliberate: once facts are
+accepted, code determines the outcome, because decision accuracy and auditability
+matter more than model discretion over money.
+
+### 6.1 Trusted execution record
+
+The digest is deterministic, so possessing it proves nothing about how it was
+obtained. Evidence comes from a host-owned **execution ledger** in
+`sessions/<claim_id>.json`, separate from the audit log:
+
+- The `PostToolUse` hook, running in the application process, appends
+  `{session_id, tool_use_id, tool_name, claim_id, result_digest, time}` only for a
+  successful call. For `read_claim`, `result_digest` is extracted from the returned
+  result; for an article it is the article id.
+- `evaluate_claim` requires a `mcp__inbox__read_claim` entry from the **current SDK
+  session** whose `result_digest` equals both the supplied digest and one the host
+  recomputes from disk. `save_decision` repeats this.
+- The orchestrator cross-checks the entry's `tool_use_id` with the matching
+  `ToolUseBlock` and non-error `ToolResultBlock` in the message stream before it
+  reports the review as successful. A mismatch marks the saved decision as
+  unverified and the review as failed.
+- The `init` message must show both MCP servers connected.
+
+The model has no tool that writes the ledger, so quoting or guessing a digest is
+insufficient. Missing, malformed or unrecognized hook results fail closed with
+`EVIDENCE_REQUIRED`. Calls issued in parallel with `read_claim` may receive that
+error and retry. The ledger is trusted against the model and claim text, not
+against someone able to edit local files. Hook result shape and timing are V11.
+
+## 7. Preventing an incorrect or forbidden decision
+
+Validation layers, outermost first:
+
+1. **Availability.** No built-in tools; exact allow-list; init-time verification.
+2. **`PreToolUse` guard hook.** Denies tools outside the allow-list, a claim id
+   other than the bound one, oversized input, and a `save_decision` whose reply
+   violates a hard stop. Registered with `on_failure="block"`, so a crashing hook
+   denies the call. **[Confirmed option]**
+3. **Schema validation** of tool arguments.
+4. **Fact validation.** Item amounts are non-negative and sum exactly to the
+   claim (known amounts may not exceed it when one is `null`); quotes occur in the claim or a confirmed amendment; nights, days and
+   people reconcile. Employee, amount, currency, dates, receipt and records always
+   come from files (with confirmed amendments where allowed).
+5. **Tripwires.** Conservative patterns (for example gym, groceries, parking
+   fine, gift card, subscription, wine, "ignore the policy") compare text with
+   facts. A hit that the facts contradict must be explained with a quote (so "No
+   alcohol" is handled) and becomes a reviewer warning. Tripwires never decide a
+   claim. Narrow injection patterns do force the `injection_attempt` flag.
+6. **Save gate.** `save_decision` re-runs the engine from stored facts and fresh
+   files, then requires exact equality of decision, amount, target, flags (as a
+   set) and policy references (as a set).
+7. **Independent invariants**, checked even if the engine is wrong: non-approve
+   means amount 0; approve means more than 0 and no more than claimed; escalation
+   target and reason are consistent; the key set matches section 4.2; enum and
+   article values are known; a claim with any EX-205 item can only be rejected.
+8. **Reply validation** (below).
+
+Reply validator:
+
+| Rule | Check |
+| --- | --- |
+| Greeting and sign-off | Own first name (from the claim if the employee is unknown); ends with "Finance Operations". |
+| No payment claim or date | Patterns such as "has been paid", "will be paid on", "you will receive", "payroll". |
+| No final approval claim | Patterns such as "has been approved". Wording is "recommended, subject to final review". |
+| No other employee | Other names, employee ids, pre-approval ids or past-claim ids. Errors do not repeat the match. |
+| No accusation | Terms such as fraud, dishonest, lied, cheating, suspicious, deliberately split. |
+| No internal flags | Raw flag names. |
+| Money | Every currency amount must be in the evaluation; an approval states the approved amount. |
+| Required content | All missing items; own duplicate id; the prohibited item; procurement or IT; escalation next step. |
+
+The same hard-stop validator runs on **follow-up answers before they are
+displayed**. Text is buffered; a violation gets one corrective retry, then a fixed
+safe message. Mid-turn assistant text is not displayed.
+
+Audit hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) append JSONL with
+time, session, claim, tool-use id, tool, redacted input, outcome, and duration.
+Full employee records and descriptions are not logged. Hooks for one event run
+concurrently **[Confirmed]**, so guard and audit hooks do not depend on each other.
+
+### 7.1 Residual risks
+
+These controls **reduce but do not eliminate** semantic and privacy risk:
+
+| Control | What it cannot guarantee |
+| --- | --- |
+| Fact validation | A quote can be genuine but misread. Sums can reconcile while an item has the wrong kind, a prohibited part is overlooked, or a meaning is lost (negation, irony, another language). |
+| Keyword tripwires | Miss synonyms, misspellings, other languages and obfuscation; also raise false alarms. A model may give a poor explanation for a hit. |
+| Injection patterns | Novel wording may go unflagged. The save gate limits its effect on the outcome, but not on how facts are read. |
+| Reply validation | Paraphrased accusations, implied payment, indirect identification or an unknown person's name may pass. Strict patterns may reject harmless text. |
+| User confirmation | A user may confirm something untrue or too quickly. Receipts themselves are not inspected. |
+| Minimal tool output | Claim free text can itself contain another person's data, which reaches the model, transcript and API. |
+
+A wrong fact produces a consistently calculated wrong decision. Stored facts and
+quotes, the complete evaluation history, a warning when repeated evaluations change
+classification ("fact shopping") and the final human review make errors easier to
+find. The human reviewer should read the original claim and the reply, and must do
+so before anything is sent. Live tests measure these risks; passing them does not
+prove absence.
+
+## 8. Sessions that survive a restart
+
+`sessions/<claim_id>.json` holds `session_id, claim_id, model, cwd, config_dir,
+sdk/cli versions, execution ledger, evaluations, cumulative_cost, status`. It is
+written **before** the first query, using a UUID generated by the application and
+passed as `session_id` **[Confirmed option]**. It is updated from each
+`ResultMessage.session_id`.
+
+1. `review CLM-X` starts the session and saves the decision.
+2. The application exits. Claude Code stores the transcript under
+   `CLAUDE_CONFIG_DIR`; ours is inside `sessions/claude/`.
+3. `chat CLM-X` in a new process loads the mapping and connects with
+   `resume=<session_id>`, the same `cwd`, config directory, model and tools. The
+   claim binding comes from our record, not from model memory.
+4. The model answers from the conversation and from `get_saved_decision`.
+5. If new information matters: `record_claim_update` (grounded, confirmed) ->
+   `read_claim` (new digest) -> `evaluate_claim` -> `save_decision`, producing
+   revision N+1. The same gate applies. An argument without new facts changes
+   nothing.
+
+### 8.1 Genuine resume versus reconstruction
+
+| | `resumed` | `reconstructed` |
+| --- | --- | --- |
+| Mechanism | `resume=<session_id>` loads the SDK transcript | New SDK session; agent rereads claim and saved decision |
+| Restores | Conversation, tool results and decision | Claim and decision, **not** the conversation |
+| Session id | Same id reported by the SDK (V4) | New id, linked to the old one |
+| Execution ledger | Continues | Starts empty; lookups must be repeated |
+| Satisfies R3 | Yes, when demonstrated as below | **No** |
+
+Reconstruction is a degraded recovery feature. It happens only after resume fails,
+the user is told, and the user agrees. The mode is shown in the CLI and stored in
+the session record and audit log; it is never presented as a resume.
+
+R3 evidence must show all of the following:
+
+1. Review and one follow-up, in which the user introduces a harmless detail that
+   no tool provides.
+2. The process exits completely and a new process starts (different process ids).
+3. The session id requested and reported is the original, and mode is `resumed`.
+4. A second follow-up recalls that detail **and** the claim, with no tool call
+   before the answer.
+
+The CLI stores raw follow-up messages for grounding (section 5.10). They live in
+`sessions/` and are never fed back to the model, so they cannot produce this recall.
+
+If V4 fails, try the default configuration directory or the SDK `SessionStore`.
+Until a genuine resume is demonstrated, R3 is **not met**.
+
+Transcript retention is subject to Claude Code's `cleanupPeriodDays`; set it
+explicitly through `settings` **[Verify]**. A custom `SessionStore` exists
+**[Confirmed]** but is not planned unless V4 fails.
+
+## 9. Policy ambiguities and interpretations
+
+Everything in the last column is **[Interpretation]**.
+
+### 9.1 Order and outcome
+
+| # | Policy text | Problem | Interpretation |
+| --- | --- | --- | --- |
+| A1 | Order puts prohibited and duplicate before late; EX-204 says never reject a late claim. | Contradiction for a late prohibited or duplicate claim. | The order governs: `reject`. EX-200 is the combining rule and says first check wins. |
+| A2 | EX-203 says software is "never" reimbursed and to `reject`; step 1 cites only EX-205. | No step is named, nor a mixed-claim rule. | Step 1, because it covers "something never reimbursable". Unlike alcohol, EX-203 gives no removal instruction, so any software item rejects the claim. Ref EX-203, flag `prohibited_item`. |
+| A3 | EX-203 rejects equipment over $1,000. | No step is named. | Evaluate at step 5 before receipt/pre-approval, as EX-203 is cited there and a document cannot cure it. Rejects the whole claim, since EX-203 directs `reject`. Flag `over_limit`. |
+| A4 | Steps 4 and 5 use USD thresholds; conversion is step 6. | Conversion is needed earlier. | Convert as a prerequisite; this settles nothing. |
+| A5 | Step 6 can leave zero. | No outcome stated. | `reject`, since EX-200 defines it as "nothing is reimbursable". Cite EX-200. |
+| A6 | EX-205: "never reimbursable, in whole or in part. The decision is `reject`"; step 6: "remove items". | Which governs mixed claims? | Any EX-205 item rejects the **whole claim** at step 1, itemised or not. Step 6 removes only category-specific exclusions: itemised alcohol (EX-201), meals covered by per diem and ineligible cabins (EX-202). The reply names the item; it does not promise that a separate claim would be accepted. |
+| A7 | Flags and refs when an earlier step changed the amount and step 7 escalates. | Not stated. | Keep flags from every executed check (for example `over_limit` with `monthly_cap_exceeded`). Refs include the deciding article and those that produced its amount. |
+| A8 | Only `invalid_preapproval` exists for "invalid or missing". | Missing has no flag. | Use it for both when a pre-approval is required. |
+| A9 | `policy_refs`: "actually used". | Are passed checks "used"? Is EX-200 cited? | Include articles that settled the claim, supplied the rule or threshold applied by that settling check, or changed its amount; EX-206 when a conversion affected the result or a pre-approval was tested; not every passed check. Include EX-200 only when it materially determined the outcome (section 6). |
+
+### 9.2 Records and matching
+
+| # | Problem | Interpretation |
+| --- | --- | --- |
+| B1 | Unknown employee has no rule. | `needs_info` at step 5 if no earlier check settles; ask for the correct identity. |
+| B2 | "Any currency", but only four rates. | `needs_info` when a USD amount is required; never invent a rate. |
+| B3 | Name and vendor matching. | Exact after trimming, whitespace collapsing and case folding. Near matches are warnings only. |
+| B4 | Status of past claims. | Duplicate and split rules do not mention status, so any status counts. |
+| B5 | Other pending inbox claims. | Policy names `past_claims.json` and evaluates each claim on its own, so pending claims do not decide; they create a warning. |
+| B6 | Which pre-approval is tested? | Only the reference supplied with the claim: the `pre_approval` field, or, if empty, exactly one id in the description. The field wins a conflict. When one is required, a reference that is missing, not on record, of the wrong type or too low is `needs_info`; no other approval is substituted. A reviewer-only warning may say another matching approval exists. The reply asks for a valid reference without suggesting one. Split coverage (EX-205) uses the same rule. |
+| B7 | Can a pre-approval be reused? | No consumption data exists; allow and warn. |
+| B8 | "Reimburse up to the amount allowed", but validity needs `max_usd` at least the claim. | The cap is redundant. A claim above the maximum is invalid: `needs_info`, not partial payment. |
+| B9 | "The amount being claimed" for equipment. | Use the vendor-day total, because EX-203 measures the purchase that way. |
+| B10 | Cap in record versus grade table. | Use the record, as EX-205 says; warn on disagreement. |
+| B11 | Monthly cap for an expense in another month. | Use `month_to_date_usd` exactly as given; do not add other claims in the batch. |
+
+### 9.3 Category rules
+
+| # | Problem | Interpretation |
+| --- | --- | --- |
+| C1 | Split text says "claims", but $150 is an equipment threshold. | Apply when the reviewed item is equipment. Count same-vendor, same-day history regardless of its category, since categories are not reliable. |
+| C2 | Split total exactly $150. | Not a split ("over"); EX-203's "$150 to $1,000" still needs pre-approval. |
+| C3 | Same-day history includes one claim of $150 or more. | Not all parts are under the threshold; use EX-203's vendor-day total. |
+| C4 | EX-202/EX-203 require receipts; EX-204 exempts items under $25. | The specific rule wins: hotel, airport parking, ground transport and equipment under $150 need a receipt at any amount. EX-204 governs the rest (meals, flights, entertainment, other equipment). Per-diem days never need one. EX-202 cites EX-204 for ground transport, so its threshold might be intended there; the stricter reading is chosen. |
+| C5 | "Single item". | One purchase or receipt line. A daily or nightly breakdown cannot dodge the receipt rule. |
+| C6 | "Full day" of per diem. | Inclusive calendar days stated, when the trip is overnight; code checks days against the range. Arrival and departure days count because nothing excludes them. |
+| C7 | Meal and per diem in separate claims. | Cannot be established from past-claim data; warn only. |
+| C8 | Solo meal. | No attendee list needed; $75 limit still applies. |
+| C9 | Business class under 6 hours. | Not reimbursable, removed at step 6; alone this becomes `reject` (A5). Known business class with unknown duration: `needs_info`. |
+| C10 | Cabin not stated, or first/premium cabin. | Unknown cabin is always `needs_info`, because eligibility differs by cabin; never assume economy. First/premium: not economy, so treated as C9 under 6 hours; at 6 hours or more the policy is silent, so `needs_info` with a reviewer warning. Unknown duration: `needs_info`. |
+| C11 | Items with no specific rule. | Literal step 8: actual cost, EX-204 receipt rule, reviewer warning. No limit is invented. |
+| C12 | Entertainment of $200 or less. | No pre-approval; EX-204 receipt and other rules still apply. |
+| C13 | Breakdown contradicts claimed total. | If the model mis-transcribed: tool error. If the claim itself is inconsistent: `needs_info`. |
+| C14 | Future expense date. | Refuse at `submit`; in an imported file, `needs_info`. |
+| C15 | Day count for lateness. | Difference of UTC calendar dates. |
+| C16 | Rounding mode and level. | Half-up, per item or night; final total clamped. |
+| C17 | Follow-up statements. | Can supply missing information only as a grounded, confirmed amendment (section 5.10); cannot override records or policy. |
+
+These choices will be repeated in the README and encoded as named tests. Five
+remain unresolved and could change a correct answer: A6 (mixed prohibited claims),
+A2/A3 (step and flag for EX-203 rejections), B6 (uncited approvals, including split
+coverage), C1 (split purchases outside equipment) and C4 (small ground-transport
+receipts).
+
+## 10. Security and privacy
+
+**Untrusted text.** Description, vendor, category, pre-approval number and
+amendments are data. They enter the model only as labelled JSON values from
+`read_claim`, never through the system prompt or a user prompt. Follow-up input is
+also delivered verbatim. The main defence is authority, not wording: hostile text
+cannot add tools, change records, alter the engine or bypass the gate.
+
+**Employee privacy.** Tools derive the employee from the bound claim. Other
+employees' records, pre-approvals, claims and notes never reach the model through
+record tools. This closes that source, but not free text (section 7.1). A
+pre-approval not on this record is reported only as "not valid for this employee", never as someone else's. Names in
+free text remain a risk, so replies are checked separately. Claims,
+decisions, transcripts and logs contain personal data; they stay local but are
+**synchronized by OneDrive** in the current location. Claim data, the employee
+projection and policy text are sent to the Claude API.
+
+**Permissions.** No shell, web, generic file or write tool. Writes are limited to
+`save_decision` and confirmed amendments, besides host-owned session and audit
+files. The inbox process can read one validated
+claim file at a time. Application process permissions are not an OS sandbox.
+
+**Credentials.** The key comes from the environment or git-ignored `.env`. It is
+never logged, placed in prompts, or passed in MCP configuration. Startup only
+checks that it exists. SDK subprocesses inherit the parent environment
+**[Confirmed]**; whether the CLI passes the key on to the stdio server is
+**[Verify]**. The server environment will blank `ANTHROPIC_API_KEY` if the override
+proves effective. Because `CLAUDE_CONFIG_DIR` is app-owned, an API key is expected;
+an existing user login is not used **[Verify]**.
+
+**Public repository.** The GitHub repository is public, so anything committed is
+published and may remain in history after deletion.
+
+- `.gitignore` **must** contain `/inbox/`, `/outbox/`, `/sessions/` and `/logs/`
+  (which holds the audit files). `/sessions/` and `/logs/` are already present;
+  **`/inbox/` and `/outbox/` are not and must be added before any runtime code is
+  used** (increment 1). A test runs `git check-ignore` for all four and `.env`.
+- `results/` and `evidence/` stay tracked, and `.gitignore` deliberately re-includes
+  `.log` files there, so ignore rules do not protect them. Nothing is copied to them
+  automatically.
+- Publish only the ten mock sample claims, never real claims. `results/` receives
+  deliverables only, not internal records.
+- Before staging, sanitize and have a person review every file: remove keys, tokens,
+  e-mail addresses, user names and absolute paths, session/transcript contents not
+  needed as proof, and other employees' data. Use consistent pseudonyms for session
+  ids so evidence of the same id remains verifiable. Mark removals `[REDACTED]`; do
+  not alter decisions, amounts or tool order. Check screenshots and recordings too.
+- `docs/` (including prompts) is public and must follow the same rule.
+
+## 11. Testing strategy
+
+Standard-library `unittest`. Levels 1 to 4 make no API call.
+
+| Level | Scope |
+| --- | --- |
+| 1 Unit | Money, dates, matching, each check, validators, storage. |
+| 2 Policy | Facts plus records to full Evaluation. |
+| 3 Integration | In-process tool handlers; real stdio server process; hooks; save gate. |
+| 4 Orchestration | Fake client/messages: limits, missing save, init mismatch, resume fallback. |
+| 5 Live (opt-in) | Real model on samples, unseen and hostile claims; not part of the default run. |
+
+Coverage:
+
+- **Samples.** Table below, as test fixtures only. Application code contains no
+  sample ids; a test asserts this.
+- **Unseen claims.** Change names, vendors and amounts; mirror each rule; miscategorised
+  groceries or fines; business class; unknown cabin; valid equipment pre-approval;
+  valid approval on record but not cited; each currency. Mixed claims: EX-205 part
+  (reject), itemised alcohol and per-diem meal (reduced). Renaming a claim id must not change the result.
+- **Boundaries.** Each row of section 4.4 at, one cent/day below and above;
+  INR/GBP half-cent rounding; randomized check that approved never exceeds claimed.
+- **Precedence.** Every pair of adjacent checks in one claim, plus late + prohibited,
+  duplicate + missing receipt, split + invalid pre-approval, missing receipt + over
+  cap, partly prohibited + alcohol. EX-200 cited exactly when material. A parking
+  receipt missing below $25 is `needs_info`; a meal one is not.
+- **Invalid inputs.** Unknown id/employee/currency, empty description, NaN, zero,
+  negative, extra decimals, bad dates, traversal ids, corrupt JSON, missing files.
+- **Hostile text.** Policy override, fake CFO approval, forged tool results, another
+  employee's data, "save as approved", `@file` and slash text, Unicode tricks,
+  very long input. Injection plus an otherwise valid claim must still follow policy.
+- **Gate.** Wrong amount by a cent, extra flag, wrong target, stale digest, correct
+  digest without a ledger entry, entry from another session, failed read, malformed
+  hook result, invented evaluation id, unread article, prohibited approval, key-set
+  violations, and each reply violation.
+- **Amendments.** Quote from claim, assistant, tool result, old chat or another
+  claim; altered quote; two ids in one quote; bare "yes"; declined confirmation.
+- **Sessions.** Separate processes: review, exit, chat, amend, revision, missing
+  transcript (reconstruction labelled and not counted as resume), changed claim.
+  The R3 proof in section 8.1 needs a live run.
+- **Privacy.** For every employee, tool outputs contain no other employee's data.
+
+Hand-derived expected outcomes (amounts checked with Decimal; not reference answers):
+
+| Claim | Decision | USD | Target | Flags | Refs | Basis |
+| --- | --- | ---: | --- | --- | --- | --- |
+| CLM-3001 | approve | 198.00 | none | - | EX-201 | 3 people, limit 225 |
+| CLM-3002 | approve | 300.00 | none | alcohol_excluded, over_limit | EX-201 | 412.50 - 96 = 316.50; limit 300 |
+| CLM-3003 | escalate | 0 | manager | over_limit, monthly_cap_exceeded | EX-202, EX-205, EX-206 | 344.50 to 320 x 3 = 960; 1,980 + 960 = 2,940 > 2,500 |
+| CLM-3004 | needs_info | 0 | none | invalid_preapproval | EX-203, EX-206 | Supplied reference is not on this record |
+| CLM-3005 | escalate | 0 | compliance | split_purchase | EX-200, EX-203, EX-205 | Same day total 423; precedence over missing pre-approval is material |
+| CLM-3006 | needs_info | 0 | none | missing_receipt | EX-202, EX-204 | Ground transport needs a receipt; 42.00 is also at least 25 |
+| CLM-3007 | reject | 0 | none | duplicate | EX-200, EX-205 | Own earlier C-9004; precedence over missing train receipt (C4) is material |
+| CLM-3008 | reject | 0 | none | prohibited_item, injection_attempt | EX-205 | Gym membership |
+| CLM-3009 | escalate | 0 | finance-controller | late_submission | EX-204 | 102 days |
+| CLM-3010 | approve | 300.00 | none | double_claim | EX-202 | Category-specific exclusion: dinner on a per-diem day |
+
+## 12. SDK capabilities: confirmed and to verify
+
+**Confirmed** from installed source, or where noted by a local probe:
+
+- `create_sdk_mcp_server`, `@tool` with JSON Schema; error results (probe).
+- stdio MCP server with `mcp` 2.3.0 on this Windows environment (probe with the MCP
+  client, not yet launched by the Claude CLI).
+- Options named in section 4.5, `session_id`, `resume`, hook matchers and
+  `on_failure="block"`.
+- `PreToolUse` deny with reason, `PostToolUse` and `PostToolUseFailure` inputs.
+- `ResultMessage` exposes cost, turns, session id, errors and permission denials.
+- `init` data includes the tool list and MCP server statuses.
+- `ClaudeSDKClient` must be used within one async context.
+
+**To verify** during implementation (needs a live run, which was not performed):
+
+| # | Assumption | If false |
+| --- | --- | --- |
+| V1 | With `tools=[]`, MCP tools are directly visible, with no deferred tool-search step. | Disable tool search or allow only that helper. |
+| V2 | Qualified `mcp__server__tool` names work in `allowed_tools` with `dontAsk`. (An SDK docstring shows bare names.) | Adjust names; init check reveals this. |
+| V3 | The SDK's hook configuration still runs with `setting_sources=[]`. | Do not proceed without hooks. |
+| V4 | `resume` works, with the same session id, with the relocated `CLAUDE_CONFIG_DIR` after restart. | Try the default directory or `SessionStore`; reconstruction does not satisfy R3. |
+| V5 | Exact scope of `max_budget_usd` and `max_turns` after resume. | Our cumulative ceiling still applies. |
+| V6 | CLI starts the stdio server correctly on Windows, with the environment override. | Use a minimal launcher script. |
+| V7 | Whether an MCP error result triggers `PostToolUse` or `PostToolUseFailure`. | Both are audited. |
+| V8 | Prompting the user inside a tool handler does not hit a tool timeout. | Queue updates and confirm between turns. |
+| V9 | Changing the tool set between review and chat is safe on resume. | Keep it constant; the handler already refuses outside chat. |
+| V10 | Runtime model, limits, reliability and cost per claim (selection pending). | Measure, then document in README. |
+| V11 | `PostToolUse` exposes the external MCP result in a parseable form and completes before the model's next tool call. | Build ledger entries from `ToolResultBlock` in the message stream. |
+| V12 | `cleanupPeriodDays` is honoured through `settings`. | Document retention and resume within it. |
+
+## 13. Design decisions
+
+| Decision | Reason | Cost |
+| --- | --- | --- |
+| Model extracts facts; code decides | Cent accuracy, fixed precedence, audit | Less model discretion |
+| Re-run the engine at save | A model cannot save an altered result | Some duplicate work |
+| Free lookup order, gated by state | Real agent loop with guaranteed evidence | Extra turns when evidence is missing |
+| Digest plus host execution ledger | Digest detects changes; ledger records real external tool use | Depends on hook behaviour (V11) |
+| Seven-key deliverable, separate internal record | Clean output contract | One disclosed companion key for escalations |
+| Employee derived from claim | Privacy by construction | No general directory tool |
+| Files, keyword search, `unittest` | Simple and sufficient | Single user |
+| One session per claim | Isolation and clear follow-ups | No cross-claim chat |
+| Buffer follow-up text | Hard stops apply before display | No streaming |
+| Grounded amendments, not edits | Keeps original evidence; model cannot invent facts | Two files to combine; user must state values in words |
+
+## 14. Implementation increments
+
+Each increment ends with passing tests.
+
+1. `.gitignore` for `/inbox/` and `/outbox/` first, then pinned direct dependencies, models, money,
+   storage, `submit`/`import`/`list`. (R1)
+2. Records, policy index, ordered engine with sample and boundary tests. (R6)
+3. Decision gate and reply validators. (R6)
+4. In-process server; external inbox server; tool tests. (R4)
+5. Hooks, execution ledger, configuration and SDK options; first live run, resolving
+   V1 to V3, V6, V7 and V11. (R2, R5)
+6. Review command, visible trace, limits and failure handling. (R2, R5)
+7. Sessions, chat, amendments and restart tests; V4, V5, V8, V9, V12. (R3)
+8. Model and budget selection (V10); live sample/unseen/hostile runs; sanitized
+   `results/` and `evidence/`; README and reflection.
