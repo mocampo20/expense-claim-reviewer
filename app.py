@@ -409,8 +409,12 @@ def bullets(lines: tuple[str, ...]) -> str:
     return "\n".join(f"- {safe_text(line)}" for line in lines)
 
 
-def show_decision(paths: Paths, view: ui_service.SavedView) -> None:
-    st.subheader("Current verified decision")
+def show_decision(
+    paths: Paths,
+    view: ui_service.SavedView,
+    title: str = "Current verified decision",
+) -> None:
+    st.subheader(title)
     if view.decision is None:
         if view.status == "not reviewed":
             st.info("This claim has no decision yet.")
@@ -752,4 +756,7 @@ def main() -> None:
         problem("This page could not be shown.", type(error).__name__)
 
 
-main()
+# Streamlit runs this file as __main__. The portal (portal.py) imports it to
+# reuse the display functions, which must not draw this application.
+if __name__ == "__main__":
+    main()

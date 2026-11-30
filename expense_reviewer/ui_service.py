@@ -11,13 +11,14 @@ process.
 """
 
 import asyncio
+import logging
 import os
 import re
 import sys
 import threading
 import time
-from collections.abc import Coroutine, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -45,6 +46,8 @@ from .storage import (
 )
 from .terminal import safe_text
 from .tool_errors import ToolFailure
+
+_LOG = logging.getLogger("expense_reviewer.ui_service")
 
 RUNTIME_VARIABLE = "EXPENSE_UI_RUNTIME_DIR"
 DEFAULT_RUNTIME_DIR = PROJECT_ROOT / "ui_runtime"
@@ -496,8 +499,13 @@ class LiveRequests:
         claim_id: str,
         kind: RequestKind,
         question: str | None = None,
+        on_finish: Callable[[LiveRequest], object] | None = None,
     ) -> LiveRequest | None:
-        """Start one request, or return None while another is still running."""
+        """Start one request, or return None while another is still running.
+
+        ``on_finish`` is called once, on the worker thread, with the ended
+        request, before it is reported as done. It cannot change the outcome.
+        """
         with self._lock:
             if self._running() is not None:
                 return None
@@ -505,14 +513,20 @@ class LiveRequests:
             request.reach("accepted")
             # Not a daemon: stopping the server must not cut off a publication.
             worker = threading.Thread(
-                target=self._work, args=(paths, request), name="live-request"
+                target=self._work,
+                args=(paths, request, on_finish),
+                name="live-request",
             )
             worker.start()
             self._requests.append(request)
             return request
 
     @staticmethod
-    def _work(paths: Paths, request: LiveRequest) -> None:
+    def _work(
+        paths: Paths,
+        request: LiveRequest,
+        on_finish: Callable[[LiveRequest], object] | None = None,
+    ) -> None:
         try:
             request.outcome = _perform(paths, request)
         except Exception as error:
@@ -521,6 +535,14 @@ class LiveRequests:
             if request.outcome is None and request.error is None:
                 request.error = "The request was interrupted."
             request.ended = time.monotonic()
+            if on_finish is not None:
+                # ``request_state`` needs the request to count as ended.
+                ended = replace(request, finished=threading.Event())
+                ended.finished.set()
+                try:
+                    on_finish(ended)
+                except Exception as error:  # the type only
+                    _LOG.error("request not recorded: %s", type(error).__name__)
             request.finished.set()
 
     def history(

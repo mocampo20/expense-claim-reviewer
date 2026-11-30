@@ -35,6 +35,11 @@ htmlcov/
 /sessions/
 /.sessions/
 /ui_runtime/
+# Enterprise portal: accounts, password hashes, claims, decisions and audit
+# events. /portal/ covers a portal runtime pointed at the project folder.
+/portal_runtime/
+/portal_demo_runtime/
+/portal/
 *.log
 # Deliverables may include logs (for example a tool-call trace).
 !/evidence/**/*.log
