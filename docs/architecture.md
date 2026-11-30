@@ -51,7 +51,8 @@ flowchart LR
 
 Data flow of one review:
 
-1. `submit` or `import` validates the claim and writes `inbox/<id>.json`.
+1. `submit` or `import` validates the claim, including that its employee is in the
+   directory (section 4.1), and writes `inbox/<id>.json`.
 2. The orchestrator writes the session record, then starts the agent with the id.
 3. The model calls `read_claim`, policy searches/reads, `get_employee_record` and
    `find_related_claims` in any order. Hooks audit each call.
@@ -136,11 +137,26 @@ Intake rules:
   Use `import` for the historical samples.
 - Amount must be a finite positive Decimal with at most two decimals. Dates are
   ISO. `receipt` is `attached` or `missing`. Description length is capped.
-- Unknown employees, unsupported currencies and blank descriptions produce a
-  warning but are accepted: the review must handle them too.
-  Structurally invalid claims are refused.
-- Re-importing identical content is a no-op; the same id with different content
-  is refused.
+- **Employee referential integrity** **[Interpretation]**. The employee must exist
+  in `data/employees.json`; this applies to `submit` and `import`:
+  - Names match after trimming, case folding and collapsing inner whitespace (B3).
+    There is no partial or fuzzy matching.
+  - The claim stores the directory's spelling, the only value intake changes in an
+    imported claim.
+  - The check runs before an id is generated or anything is saved. `submit` asks
+    for the name again until it matches or the user cancels. `import` reports each
+    rejected claim, saves nothing for it, continues with the rest and exits with 1.
+  - Messages do not repeat the rejected name or list directory entries.
+  - Intake fails closed: if the directory is missing, unreadable or has two names
+    that match each other, nothing is accepted.
+  - The check belongs to intake, not to the `Claim` schema or storage. Stored
+    claims stay readable, and none is rewritten or deleted. One that predates the
+    rule, or whose employee later leaves the directory, is still possible, so the
+    review keeps handling unknown employees (B1).
+- Unsupported currencies and blank descriptions produce a warning but are
+  accepted: the review must handle them. Structurally invalid claims are refused.
+- Re-importing identical content (compared with the canonical name) is a no-op;
+  the same id with different content is refused.
 
 ### 4.2 Schemas
 
@@ -368,7 +384,9 @@ It has no list, write or arbitrary-path capability.
   `null` when the reference is not on this record. Other approvals on the record
   are not returned, so the model cannot substitute one. Omits manager, notes, cost
   centre and approver.
-- **Errors:** Unknown employee is a normal `{found: false}` result.
+- **Errors:** Unknown employee is a normal `{found: false}` result. Intake rejects
+  unknown names (section 4.1), so this covers only claims already stored without a
+  match.
 
 ### 5.5 `find_related_claims`
 
@@ -678,7 +696,7 @@ Everything in the last column is **[Interpretation]**.
 
 | # | Problem | Interpretation |
 | --- | --- | --- |
-| B1 | Unknown employee has no rule. | `needs_info` at step 5 if no earlier check settles; ask for the correct identity. |
+| B1 | Unknown employee has no rule. | Intake rejects the claim (section 4.1). For a stored claim that no longer or never matched: `needs_info` at step 5 if no earlier check settles; ask for the correct identity. |
 | B2 | "Any currency", but only four rates. | `needs_info` when a USD amount is required; never invent a rate. |
 | B3 | Name and vendor matching. | Exact after trimming, whitespace collapsing and case folding. Near matches are warnings only. |
 | B4 | Status of past claims. | Duplicate and split rules do not mention status, so any status counts. |
@@ -793,6 +811,11 @@ Coverage:
   duplicate + missing receipt, split + invalid pre-approval, missing receipt + over
   cap, partly prohibited + alcohol. EX-200 cited exactly when material. A parking
   receipt missing below $25 is `needs_info`; a meal one is not.
+- **Employee integrity.** At intake: unknown, empty and partial names rejected for
+  `submit` and `import`; correction at the prompt; canonical name stored; no id
+  generated or file written without a match; unavailable or ambiguous directory
+  refused; existing files unchanged. The review's unknown-employee path is tested
+  with a claim file written directly.
 - **Invalid inputs.** Unknown id/employee/currency, empty description, NaN, zero,
   negative, extra decimals, bad dates, traversal ids, corrupt JSON, missing files.
 - **Hostile text.** Policy override, fake CFO approval, forged tool results, another
@@ -865,6 +888,7 @@ Hand-derived expected outcomes (amounts checked with Decimal; not reference answ
 | Digest plus host execution ledger | Digest detects changes; ledger records real external tool use | Depends on hook behaviour (V11) |
 | Seven-key deliverable, separate internal record | Clean output contract | One disclosed companion key for escalations |
 | Employee derived from claim | Privacy by construction | No general directory tool |
+| Employee must exist at intake; canonical name stored | Every new claim maps to one directory record | A new employee must be added to the directory first; rejected claims are only reported, not kept |
 | Files, keyword search, `unittest` | Simple and sufficient | Single user |
 | One session per claim | Isolation and clear follow-ups | No cross-claim chat |
 | Buffer follow-up text | Hard stops apply before display | No streaming |

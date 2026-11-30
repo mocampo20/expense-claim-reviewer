@@ -217,3 +217,210 @@ Identify any remaining unresolved policy ambiguity that materially affects corre
 
 Stop after updating the documentation.
 ````
+
+## Prompt #004
+
+````text
+# Prompt #004 — Claim Intake Implementation
+
+## Objective
+
+Implement increment 1 of docs/architecture.md, satisfying R1 (Claim Intake).
+
+Build a working, locally testable Python CLI that accepts, validates and persists expense claims without using an LLM.
+
+## Step 1 — Repository safety
+
+Before creating runtime data:
+
+- Update .gitignore to exclude /inbox/, /outbox/, /sessions/ and /logs/.
+- Preserve existing exclusions and exceptions.
+- Verify that .env and all runtime directories are ignored.
+- Verify that .env.example, results/ and evidence/ remain trackable.
+- Remember that this repository is public.
+
+## Step 2 — Dependencies
+
+- Inspect the currently installed versions of pydantic and mcp.
+- Pin the direct dependencies required by the approved architecture.
+- Preserve the existing claude-agent-sdk version.
+- Do not install or upgrade packages without reporting the need first.
+
+## Step 3 — Package structure
+
+Create the required initial modules:
+
+- expense_reviewer/__init__.py
+- expense_reviewer/__main__.py
+- expense_reviewer/cli.py
+- expense_reviewer/config.py
+- expense_reviewer/models.py
+- expense_reviewer/money.py
+- expense_reviewer/storage.py
+
+Create the tests/ directory and appropriate test modules.
+
+Implement only the functionality needed for this increment. Do not create unnecessary placeholder modules.
+
+## Step 4 — Claim schema
+
+Implement the Claim model using the original assessment data format.
+
+Fields:
+
+- id
+- employee
+- submitted_at
+- expense_date
+- category
+- vendor
+- amount
+- currency
+- receipt
+- pre_approval
+- description
+
+Requirements:
+
+- Validate types and required fields.
+- Use Decimal for monetary values.
+- Reject non-finite, zero and negative amounts.
+- Reject amounts with more than two decimal places.
+- Validate dates and claim identifiers.
+- Prevent path traversal.
+- Implement the distinction between structural errors and review-time warnings described in the architecture.
+- Do not invent missing information.
+
+## Step 5 — Persistence
+
+Implement:
+
+- One JSON file per unique claim.
+- Safe, atomic persistence.
+- Generated unique identifiers for manually submitted claims.
+- Idempotent imports.
+- Rejection of conflicting claims using an existing identifier.
+- Controlled handling of corrupt or missing files.
+- Safe path resolution.
+
+Ensure that original assessment files remain unchanged.
+
+Support temporary runtime directories so automated tests do not pollute the actual application inbox.
+
+## Step 6 — CLI
+
+Implement the following commands:
+
+- python -m expense_reviewer --help
+- python -m expense_reviewer submit
+- python -m expense_reviewer import FILE
+- python -m expense_reviewer list
+
+The submit command must support interactive claim entry.
+
+The import command must support an individual claim or a list of claims and preserve original identifiers and submission dates.
+
+The list command must display persisted claims and their review status without calling a model.
+
+Review functionality is not part of this increment.
+
+## Step 7 — Automated tests
+
+Use standard-library unittest.
+
+Cover:
+
+- Valid and invalid claim schemas.
+- Decimal precision.
+- Invalid amounts and dates.
+- Unique identifier generation.
+- Valid individual and batch imports.
+- Identical duplicate imports.
+- Conflicting duplicate identifiers.
+- Path traversal attempts.
+- Corrupt JSON.
+- Persistence across separate application processes.
+- Original data integrity.
+- Runtime directory exclusions.
+- Importing all ten original sample claims into an isolated temporary directory.
+
+Run all tests locally.
+
+## Step 8 — Documentation
+
+- Append this complete prompt to docs/development_prompts.md as Prompt #004.
+- Create a concise docs/implementation_notes.md documenting this increment.
+- Include commands, design decisions, limitations and actual test results.
+- Record any necessary deviations from the architecture.
+
+## Constraints
+
+- Do not access instructor materials.
+- Do not modify original data or policy files.
+- Do not implement the policy engine yet.
+- Do not implement MCP servers yet.
+- Do not implement the agent loop yet.
+- Do not call any LLM API from the application.
+- Do not require an API key to run or test this increment.
+- Do not hard-code sample claim identifiers or expected decisions in application code.
+- Do not stage, commit or push changes.
+- Do not expose credentials or sensitive information.
+- Keep code, comments, tests and project documentation in English.
+- Prioritize readability and maintainability.
+
+## Acceptance criteria
+
+- The Python package is executable.
+- All three intake commands work.
+- Claims persist after a full application restart.
+- All ten sample claims can be imported successfully.
+- Duplicate imports do not create duplicate files.
+- Invalid claims are handled gracefully.
+- All automated tests pass.
+- Runtime files are excluded from Git.
+- No application-level LLM API calls are made.
+
+## Final report
+
+Report:
+
+1. Files created and modified.
+2. Implementation summary.
+3. Commands executed.
+4. Actual tests passed, failed or skipped.
+5. Any deviations from the architecture.
+6. Remaining limitations.
+7. Manual verification commands for the user.
+
+Stop after completing increment 1.
+````
+
+## Prompt #004.1
+
+````text
+# Prompt #004.1 — Employee Validation
+
+Update the claim intake implementation to enforce employee referential integrity.
+
+Requirements:
+- Validate the employee against data/employees.json before generating a claim ID or persisting a claim.
+- Apply this validation to both submit and import.
+- Normalize leading/trailing whitespace and perform case-insensitive matching.
+- Store the canonical employee name from the employee directory.
+- Reject unknown or empty employee names.
+- For interactive submission, allow the user to correct an invalid employee name.
+- For imports, report rejected claims without saving them.
+- Do not modify or delete existing claims automatically.
+- Update the relevant automated tests and architecture documentation to reflect this design decision.
+- Append this prompt to docs/development_prompts.md.
+- Run all existing and new unit tests.
+
+Constraints:
+- Work within the current project directory.
+- Preserve the original assessment data and policies.
+- Do not introduce unrelated changes.
+- Do not make API calls.
+- Do not stage, commit or push changes.
+
+Provide a concise report of modified files, test results and remaining limitations.
+````

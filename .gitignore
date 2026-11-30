@@ -25,9 +25,12 @@ htmlcov/
 *.swp
 .claude/settings.local.json
 
-# --- Local runtime logs and session data ---
+# --- Local runtime data: claims, decisions, logs and sessions ---
+# This repository is public and these directories hold personal data.
 # Directories are anchored to the project root so that copies placed inside
 # results/ or evidence/ remain trackable.
+/inbox/
+/outbox/
 /logs/
 /sessions/
 /.sessions/
