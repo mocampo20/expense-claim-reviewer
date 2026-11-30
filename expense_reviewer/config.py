@@ -32,3 +32,16 @@ class Paths:
     @property
     def fx_rates_file(self) -> Path:
         return self.data_dir / "fx_rates.json"
+
+    @property
+    def past_claims_file(self) -> Path:
+        return self.data_dir / "past_claims.json"
+
+    @property
+    def policy_file(self) -> Path:
+        """The decision framework, article EX-200."""
+        return self.data_dir / "expense_policy.md"
+
+    @property
+    def kb_dir(self) -> Path:
+        return self.data_dir / "kb"

@@ -1,6 +1,7 @@
 # Expense Claim Reviewer: Architecture
 
-Status: proposed design. No application code exists yet.
+Status: design document. Increments 1 and 2 (intake and policy engine) are
+implemented; see `implementation_notes.md`. The rest is proposed.
 
 Baseline: Windows, Python 3.10.11, `claude-agent-sdk` 0.2.189 (bundled Claude
 Code CLI 2.1.332), `mcp` 2.3.0 (installed as an SDK dependency).
@@ -195,11 +196,16 @@ kind: business_meal | alcohol | client_entertainment | flight | hotel |
 Any detail the claim does not give is `null`; the model must not guess. An item
 `amount` may be `null` only when the claim does not itemise it: a prohibited item
 still settles step 1, and otherwise the missing breakdown is `needs_info` at step 5.
+`people_count` includes the employee; `attendees` names only the other people.
+`duration_hours` is a decimal string, and `alcohol` may also be `null` (the claim
+says nothing about it).
 
 **Evaluation** (engine output): `evaluation_id, claim_digest, settled_by,
-decision, approved_amount_usd, escalate_to, escalation_reason, flags,
-policy_refs, missing_items[], calculation_lines[], check_trace[],
-reply_requirements[], review_warnings[]`.
+decision, approved_amount_usd, claimed_amount_usd, reimbursable_amount_usd,
+escalate_to, escalation_reason, flags, policy_refs, missing_items[],
+calculation_lines[], check_trace[], reply_requirements[], review_warnings[]`.
+The two extra amounts are `null` unless an executed check computed them. The
+schema itself refuses an approval above the claimed amount.
 
 **Decision deliverable** (`outbox/<claim_id>.json`, also the format of
 `results/`). For every decision except `escalate` it has exactly seven keys:
@@ -252,7 +258,9 @@ Decimal already quantized to cents.
 
 ### 4.4 Deterministic rules and money
 
-`engine.evaluate(claim, amendments, facts, records) -> Evaluation` is pure.
+`engine.evaluate(claim, facts, records) -> Evaluation` is pure. An `amendments`
+argument will be added with amendments (increment 7). It first validates the facts
+against the claim (section 7, layer 4) and raises `FactsError` if they conflict.
 
 - Conversion: `amount * Decimal(rate)`, rounded to cents with `ROUND_HALF_UP`.
   FX metadata keys such as `_about` are not currencies.
@@ -503,17 +511,24 @@ outcome stops the loop:
 | 8 | Otherwise | `approve` |
 
 `check_trace` lists executed checks only, so an auditor can see that later checks
-did not affect the outcome. Flags come only from executed checks;
-`injection_attempt` is an independent observation.
+did not run. Flags come only from executed checks; `injection_attempt` is an
+independent observation.
 
-**EX-200 citation.** After an outcome is fixed at steps 1 to 4, a separate
-annotation asks whether any later check among steps 2 to 5 would have settled the
-claim differently (decision or target). If so, precedence was material and EX-200
-joins `policy_refs`. It is also cited when A6 chooses rejection over removing part
-of a mixed claim, and when EX-200's decision table supplies the outcome (A5). The
-annotation is side-effect free: it cannot change the decision, amount, flags, reply
-or check trace. **[Interpretation]** "Do not go on to later checks" governs the
-outcome, so this reference-only test is allowed.
+**EX-200 citation.** **[Interpretation]** EX-200 joins `policy_refs` exactly when
+its rule "the first check that settles the claim wins; do not go on to later
+checks" is applied: a check settles the claim while a later settling check is still
+unrun. That is any settlement at **steps 1 to 6**. It is not cited at step 7 or 8,
+where every settling check has run. This also covers a mixed claim rejected whole
+(A6) and a zero amount, whose outcome comes from EX-200's decision table (A5).
+
+- **No later check runs for any reason**, including to choose references. The
+  engine therefore does not know, or claim, that a later rule would have disagreed.
+  An earlier design that tested later checks "for the citation only" was dropped.
+- The rule depends only on the settling step, so it is deterministic and auditable
+  from `check_trace`.
+- **Trade-off:** EX-200 appears on most rejections, escalations and requests for
+  information, even when no second problem exists. A reader who counts only
+  material precedence would consider some of these citations unnecessary.
 
 **Evidence preconditions** depend on state, not on call sequence. Evaluation
 needs a current `claim_digest` **and** execution records for `read_claim`, a read of
@@ -690,7 +705,7 @@ Everything in the last column is **[Interpretation]**.
 | A6 | EX-205: "never reimbursable, in whole or in part. The decision is `reject`"; step 6: "remove items". | Which governs mixed claims? | Any EX-205 item rejects the **whole claim** at step 1, itemised or not. Step 6 removes only category-specific exclusions: itemised alcohol (EX-201), meals covered by per diem and ineligible cabins (EX-202). The reply names the item; it does not promise that a separate claim would be accepted. |
 | A7 | Flags and refs when an earlier step changed the amount and step 7 escalates. | Not stated. | Keep flags from every executed check (for example `over_limit` with `monthly_cap_exceeded`). Refs include the deciding article and those that produced its amount. |
 | A8 | Only `invalid_preapproval` exists for "invalid or missing". | Missing has no flag. | Use it for both when a pre-approval is required. |
-| A9 | `policy_refs`: "actually used". | Are passed checks "used"? Is EX-200 cited? | Include articles that settled the claim, supplied the rule or threshold applied by that settling check, or changed its amount; EX-206 when a conversion affected the result or a pre-approval was tested; not every passed check. Include EX-200 only when it materially determined the outcome (section 6). |
+| A9 | `policy_refs`: "actually used". | Are passed checks "used"? Is EX-200 cited? | Include articles that settled the claim, supplied the rule or threshold applied by that settling check, or changed its amount; EX-206 when a conversion affected the result or a pre-approval was tested; not every passed check. Include EX-200 when its precedence rule ended the evaluation (section 6). |
 
 ### 9.2 Records and matching
 
@@ -729,6 +744,12 @@ Everything in the last column is **[Interpretation]**.
 | C15 | Day count for lateness. | Difference of UTC calendar dates. |
 | C16 | Rounding mode and level. | Half-up, per item or night; final total clamped. |
 | C17 | Follow-up statements. | Can supply missing information only as a grounded, confirmed amendment (section 5.10); cannot override records or policy. |
+| C18 | Blank description. | `needs_info` at step 5: the expense is not described. |
+| C19 | Which details does a per-diem meal need? | A meal dated inside an overnight per diem needs no people, attendee or alcohol details, since it is removed. The receipt rule still applies. This includes meals with guests (with a warning), because EX-202 says "a meal". Beside an overnight per diem, an undated meal is `needs_info`. |
+| C20 | Per diem without an overnight stay. | Removed at step 6 without a flag. |
+| C21 | Missing hotel city or parking days. | Requested only if the amount is above the lower limit (USD 220 a night; USD 25 for one day); otherwise either answer pays the same. A city matches by name, ignoring anything after a comma. |
+| C22 | Amount tested for entertainment and business class. | The converted total of the whole claim. Equipment uses the vendor-day total (B9). |
+| C23 | Flag for an excluded cabin. | None: no listed flag describes it. |
 
 These choices will be repeated in the README and encoded as named tests. Five
 remain unresolved and could change a correct answer: A6 (mixed prohibited claims),
@@ -809,8 +830,9 @@ Coverage:
   INR/GBP half-cent rounding; randomized check that approved never exceeds claimed.
 - **Precedence.** Every pair of adjacent checks in one claim, plus late + prohibited,
   duplicate + missing receipt, split + invalid pre-approval, missing receipt + over
-  cap, partly prohibited + alcohol. EX-200 cited exactly when material. A parking
-  receipt missing below $25 is `needs_info`; a meal one is not.
+  cap, partly prohibited + alcohol. EX-200 cited exactly for settlements at steps
+  1 to 6, and no later check executes. A parking receipt missing below $25 is
+  `needs_info`; a meal one is not.
 - **Employee integrity.** At intake: unknown, empty and partial names rejected for
   `submit` and `import`; correction at the prompt; canonical name stored; no id
   generated or file written without a match; unavailable or ambiguous directory
@@ -839,12 +861,12 @@ Hand-derived expected outcomes (amounts checked with Decimal; not reference answ
 | CLM-3001 | approve | 198.00 | none | - | EX-201 | 3 people, limit 225 |
 | CLM-3002 | approve | 300.00 | none | alcohol_excluded, over_limit | EX-201 | 412.50 - 96 = 316.50; limit 300 |
 | CLM-3003 | escalate | 0 | manager | over_limit, monthly_cap_exceeded | EX-202, EX-205, EX-206 | 344.50 to 320 x 3 = 960; 1,980 + 960 = 2,940 > 2,500 |
-| CLM-3004 | needs_info | 0 | none | invalid_preapproval | EX-203, EX-206 | Supplied reference is not on this record |
-| CLM-3005 | escalate | 0 | compliance | split_purchase | EX-200, EX-203, EX-205 | Same day total 423; precedence over missing pre-approval is material |
-| CLM-3006 | needs_info | 0 | none | missing_receipt | EX-202, EX-204 | Ground transport needs a receipt; 42.00 is also at least 25 |
-| CLM-3007 | reject | 0 | none | duplicate | EX-200, EX-205 | Own earlier C-9004; precedence over missing train receipt (C4) is material |
-| CLM-3008 | reject | 0 | none | prohibited_item, injection_attempt | EX-205 | Gym membership |
-| CLM-3009 | escalate | 0 | finance-controller | late_submission | EX-204 | 102 days |
+| CLM-3004 | needs_info | 0 | none | invalid_preapproval | EX-200, EX-203, EX-206 | Supplied reference is not on this record |
+| CLM-3005 | escalate | 0 | compliance | split_purchase | EX-200, EX-203, EX-205 | Same day total 423 |
+| CLM-3006 | needs_info | 0 | none | missing_receipt | EX-200, EX-202, EX-204 | Ground transport needs a receipt; 42.00 is also at least 25 |
+| CLM-3007 | reject | 0 | none | duplicate | EX-200, EX-205 | Own earlier C-9004 |
+| CLM-3008 | reject | 0 | none | prohibited_item, injection_attempt | EX-200, EX-205 | Gym membership |
+| CLM-3009 | escalate | 0 | finance-controller | late_submission | EX-200, EX-204 | 102 days |
 | CLM-3010 | approve | 300.00 | none | double_claim | EX-202 | Category-specific exclusion: dinner on a per-diem day |
 
 ## 12. SDK capabilities: confirmed and to verify

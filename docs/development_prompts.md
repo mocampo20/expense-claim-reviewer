@@ -424,3 +424,54 @@ Constraints:
 
 Provide a concise report of modified files, test results and remaining limitations.
 ````
+
+## Prompt #005
+
+````text
+# Prompt #005 — Policy Engine Implementation
+
+Implement increment 2 of docs/architecture.md, focusing on R6 and decision accuracy.
+
+## Requirements
+
+- Implement records.py, policy_index.py and engine.py.
+- Extend models.py and money.py as needed.
+- Read employee records, historical claims, exchange rates and policy articles.
+- Implement structured Facts and Evaluation schemas.
+- Apply EX-200 through EX-206 using deterministic Python rules.
+- Preserve the mandatory order of checks and stop when a rule settles the decision.
+- Do not execute subsequent checks solely to determine policy references. Cite EX-200 when its precedence rule is applied and document the citation strategy.
+- Use Decimal for all monetary calculations.
+- Enforce prohibited expenses, duplicates, filing deadlines, split purchases, documentation, pre-approvals, category limits and monthly caps.
+- Preserve the recently implemented employee referential integrity.
+- Prevent approvals exceeding the original claimed amount.
+- Return structured decisions, amounts, flags, policy references, escalation information and calculation details.
+- Keep the policy engine independent of Claude Agent SDK and MCP.
+
+## Testing
+
+- Test all ten sample claims using independently prepared structured facts.
+- Keep expected sample decisions exclusively in tests.
+- Include unseen claims, boundary conditions, mixed prohibited expenses, invalid pre-approvals and policy precedence.
+- Test that later checks do not execute after an earlier check settles a claim.
+- Run the complete existing and new test suite.
+
+## Constraints
+
+- Work exclusively within the current project directory.
+- Preserve original assessment data and policies.
+- Do not hard-code sample claim outcomes in application code.
+- Do not implement MCP servers or agent orchestration yet.
+- Do not make API calls.
+- Do not install new dependencies.
+- Do not stage, commit or push changes.
+- Keep code and documentation in English.
+- Append this prompt to docs/development_prompts.md.
+- Update documentation only where necessary.
+
+## Final report
+
+Provide a concise summary of modified files, actual test results, expected versus calculated sample decisions, policy interpretations and remaining limitations.
+
+Stop after completing increment 2.
+````

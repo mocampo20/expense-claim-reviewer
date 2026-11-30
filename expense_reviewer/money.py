@@ -1,7 +1,7 @@
 """Exact monetary amounts. Binary floats are never accepted."""
 
 import re
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 CENT = Decimal("0.01")
 
@@ -47,3 +47,36 @@ def parse_amount_text(text: str) -> Decimal:
 def format_amount(amount: Decimal) -> str:
     """Render an amount without exponent notation, e.g. ``198.00``."""
     return format(amount, "f")
+
+
+def validate_non_negative(value: object) -> Decimal:
+    """Like ``validate_amount``, but zero is allowed (for example no spend yet)."""
+    # ``type`` excludes bool; a signaling NaN cannot be compared with zero.
+    is_zero = (type(value) is int and value == 0) or (
+        isinstance(value, Decimal) and value.is_zero()
+    )
+    if is_zero:
+        return Decimal("0.00")
+    return validate_amount(value)
+
+
+def parse_decimal_text(value: object) -> Decimal:
+    """Parse a non-negative decimal string with at most two decimals.
+
+    Used for extracted facts. A Decimal is also accepted; floats and ints are not.
+    """
+    if isinstance(value, str) and _PLAIN_NUMBER.fullmatch(value):
+        value = Decimal(value)
+    if not isinstance(value, Decimal):
+        raise ValueError('must be a decimal string such as "198.50"')
+    return validate_non_negative(value)
+
+
+def round_cents(amount: Decimal) -> Decimal:
+    """Round to the nearest cent, with halves away from zero."""
+    return amount.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def convert_to_usd(amount: Decimal, rate: Decimal) -> Decimal:
+    """Multiply exactly, then round once to cents."""
+    return round_cents(amount * rate)

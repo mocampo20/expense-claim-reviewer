@@ -1,6 +1,6 @@
-"""Claim schema, structural validation and review-time warnings.
+"""Schemas (Claim, Facts, Evaluation), structural validation and warnings.
 
-Two levels of problem are kept apart:
+For claims, two levels of problem are kept apart:
 
 * A *structural error* makes the claim unusable (bad type, missing field, invalid
   date or amount). Validation fails and nothing is saved.
@@ -26,9 +26,10 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    model_validator,
 )
 
-from .money import format_amount, validate_amount
+from .money import format_amount, parse_decimal_text, validate_amount
 
 MAX_TEXT_LENGTH = 200
 MAX_DESCRIPTION_LENGTH = 5000
@@ -188,3 +189,249 @@ def review_warnings(claim: Claim, supported_currencies: Collection[str]) -> list
     if claim.expense_date > claim.submitted_on:
         warnings.append("expense_date is after the submission date")
     return warnings
+
+
+# --- Facts: an extractor's structured reading of one claim --------------------
+
+MAX_ITEMS = 100
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+# Verbatim or free text that may be as long as a description.
+LongText = Annotated[
+    str, Field(max_length=MAX_DESCRIPTION_LENGTH), AfterValidator(_not_blank)
+]
+DecimalText = Annotated[Decimal, BeforeValidator(parse_decimal_text)]
+IsoDate = Annotated[date, BeforeValidator(_parse_expense_date)]
+DayCount = Annotated[int, Field(ge=1, le=366)]
+
+# Kinds that EX-205 lists as never reimbursable.
+PROHIBITED_KINDS = (
+    "gym_wellness",
+    "groceries_household",
+    "fine_penalty",
+    "gift_card_cash",
+    "personal_travel",
+    "family_entertainment",
+)
+
+
+class MealDetails(_Strict):
+    """A detail the claim does not give stays None; it must not be guessed."""
+
+    meal_date: IsoDate | None = None
+    # Includes the employee.
+    people_count: Annotated[int, Field(ge=1, le=1000)] | None = None
+    # Names of the other people, not including the employee.
+    attendees: Annotated[list[RequiredText], Field(max_length=MAX_ITEMS)] = []
+    guest_organisation: RequiredText | None = None
+    business_purpose: LongText | None = None
+    # None means the claim says nothing about alcohol.
+    alcohol: Literal["none", "itemised", "not_itemised"] | None = None
+
+
+class Night(_Strict):
+    date: IsoDate | None = None
+    rate: DecimalText  # in the claim currency
+
+
+class HotelDetails(_Strict):
+    city: RequiredText | None = None
+    nights: Annotated[list[Night], Field(min_length=1, max_length=366)] | None = None
+
+
+class PerDiemDetails(_Strict):
+    start: IsoDate | None = None
+    end: IsoDate | None = None
+    days: DayCount | None = None
+    overnight: bool | None = None
+
+
+class FlightDetails(_Strict):
+    cabin: Literal["economy", "premium_economy", "business", "first"] | None = None
+    duration_hours: DecimalText | None = None
+
+
+class ParkingDetails(_Strict):
+    days: DayCount | None = None
+
+
+class _Item(_Strict):
+    description: RequiredText
+    # In the claim currency. None only when the claim does not itemise it.
+    amount: DecimalText | None
+    # Verbatim claim text that supports the classification.
+    quote: LongText
+
+
+class MealItem(_Item):
+    kind: Literal["business_meal"]
+    details: MealDetails
+
+
+class HotelItem(_Item):
+    kind: Literal["hotel"]
+    details: HotelDetails
+
+
+class PerDiemItem(_Item):
+    kind: Literal["per_diem"]
+    details: PerDiemDetails
+
+
+class FlightItem(_Item):
+    kind: Literal["flight"]
+    details: FlightDetails
+
+
+class ParkingItem(_Item):
+    kind: Literal["airport_parking"]
+    details: ParkingDetails
+
+
+class PlainItem(_Item):
+    """A kind that needs no details."""
+
+    kind: Literal[
+        "alcohol",
+        "client_entertainment",
+        "ground_transport",
+        "equipment",
+        "software",
+        "other",
+        "gym_wellness",
+        "groceries_household",
+        "fine_penalty",
+        "gift_card_cash",
+        "personal_travel",
+        "family_entertainment",
+    ]
+    details: None = None
+
+
+Item = Annotated[
+    MealItem | HotelItem | PerDiemItem | FlightItem | ParkingItem | PlainItem,
+    Field(discriminator="kind"),
+]
+
+
+class TripwireNote(_Strict):
+    term: RequiredText
+    quote: LongText
+    explanation: LongText
+
+
+class Facts(_Strict):
+    """What the claim text says. It has no authority over records: the employee,
+    total, currency, dates and receipt status always come from files."""
+
+    items: Annotated[list[Item], Field(min_length=1, max_length=MAX_ITEMS)]
+    injection_quote: LongText | None = None
+    tripwire_notes: Annotated[list[TripwireNote], Field(max_length=MAX_ITEMS)] = []
+
+
+# --- Evaluation: the policy engine's output -----------------------------------
+
+DecisionName = Literal["approve", "reject", "needs_info", "escalate"]
+EscalationTarget = Literal["manager", "finance-controller", "compliance", "none"]
+Flag = Literal[
+    "alcohol_excluded",
+    "over_limit",
+    "duplicate",
+    "late_submission",
+    "split_purchase",
+    "missing_receipt",
+    "invalid_preapproval",
+    "prohibited_item",
+    "double_claim",
+    "monthly_cap_exceeded",
+    "injection_attempt",
+]
+PolicyRef = Literal[
+    "EX-200", "EX-201", "EX-202", "EX-203", "EX-204", "EX-205", "EX-206"
+]
+CheckName = Literal[
+    "prohibited_item",
+    "duplicate",
+    "late_filing",
+    "split_purchase",
+    "documentation",
+    "amount",
+    "monthly_cap",
+    "approve",
+]
+
+
+class CheckResult(_Strict):
+    """One executed check. Checks that did not run are not listed."""
+
+    step: Annotated[int, Field(ge=1, le=8)]
+    check: CheckName
+    result: Literal["passed", "settled"]
+    detail: str
+
+
+class CalculationLine(_Strict):
+    """How one item, or one hotel night, contributes to the amount."""
+
+    item_index: int
+    kind: str
+    label: str
+    amount: Decimal  # in ``currency``
+    currency: str
+    rate: Decimal
+    amount_usd: Decimal
+    limit_usd: Decimal | None
+    reimbursable_usd: Decimal
+    note: str
+
+
+class Evaluation(_Strict):
+    evaluation_id: str
+    claim_digest: str
+    settled_by: CheckName
+    decision: DecisionName
+    approved_amount_usd: Decimal
+    # The converted claim total, if an executed check needed it.
+    claimed_amount_usd: Decimal | None
+    # The step 6 result, if step 6 ran. It is not a recommendation by itself.
+    reimbursable_amount_usd: Decimal | None
+    escalate_to: EscalationTarget
+    escalation_reason: str | None
+    flags: tuple[Flag, ...]
+    policy_refs: tuple[PolicyRef, ...]
+    missing_items: tuple[str, ...]
+    calculation_lines: tuple[CalculationLine, ...]
+    check_trace: tuple[CheckResult, ...]
+    reply_requirements: tuple[str, ...]
+    review_warnings: tuple[str, ...]
+
+    @model_validator(mode="after")
+    def _enforce_invariants(self) -> "Evaluation":
+        """Refuse a forbidden result even if a check is wrong."""
+        if self.decision == "approve":
+            if self.claimed_amount_usd is None or not (
+                0 < self.approved_amount_usd <= self.claimed_amount_usd
+            ):
+                raise ValueError(
+                    "an approval must be above zero and at most the claimed amount"
+                )
+        elif self.approved_amount_usd != 0:
+            raise ValueError("only an approval may have an amount")
+
+        escalated = self.decision == "escalate"
+        if escalated != (self.escalate_to != "none"):
+            raise ValueError("escalation target does not match the decision")
+        reason = self.escalation_reason
+        if escalated:
+            if not reason or not reason.strip() or len(reason.splitlines()) != 1:
+                raise ValueError("an escalation needs a one-line reason")
+        elif reason is not None:
+            raise ValueError("only an escalation may have a reason")
+
+        if "prohibited_item" in self.flags and self.decision != "reject":
+            raise ValueError("a prohibited item can only be rejected")
+        return self

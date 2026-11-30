@@ -147,3 +147,79 @@ store the directory's spelling. The rules are in section 4.1 of `architecture.md
 
 Run on 2026-11-30 in the same environment: 90 tests, 89 passed, 0 failed,
 1 skipped (the symbolic-link test described above).
+
+## Increment 2: policy engine (R6)
+
+No CLI command, MCP server, agent or model call was added. The engine is a Python
+function that takes facts prepared elsewhere:
+
+```python
+records = load_records(Paths())
+facts = parse_facts(data)                  # structured reading of the claim text
+result = evaluate(claim, facts, records)   # an Evaluation
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `records.py` | Read-only employees, past claims and FX rates; only needed fields. |
+| `policy_index.py` | The seven articles and keyword search, for later tools. |
+| `engine.py` | Fact validation, the ordered checks and amounts. |
+| `models.py` | Adds `Facts` and `Evaluation`; the latter enforces invariants. |
+| `money.py` | Adds decimal-string parsing, half-up rounding and conversion. |
+
+The EX-200 citation strategy is in section 6 of `architecture.md`, and
+interpretations (including new C18 to C23) are in section 9.
+
+### Design decisions
+
+- **Rules are written in Python.** `policy_index.py` is not used by the engine. A
+  test checks that the main figures still appear in the articles.
+- **Everything is lazy.** A conversion or lookup happens only inside a running
+  check, so a prohibited claim reads no record or rate.
+- **Fact validation runs first** and is not a policy check: quotes must occur
+  verbatim in the description, vendor or category; amounts, nights and attendees
+  must reconcile. A failure raises `FactsError`; it never produces a decision.
+- **Within step 5**, the over-USD 1,000 equipment rejection is tested first (A3);
+  otherwise every missing item is collected.
+- **Calculation lines exist only if step 6 ran.** A step 7 escalation keeps them and
+  `reimbursable_amount_usd`, with an approved amount of zero.
+
+### Deviations from the architecture
+
+1. `evaluate` has no `amendments` argument yet (increment 7), so the digest covers
+   the claim only.
+2. The EX-200 "reference-only" annotation was removed, as it ran later checks.
+   Four sample claims therefore cite EX-200 where the earlier table did not.
+3. The warning about other pending inbox claims (B5) is not implemented: the engine
+   reads `past_claims.json` only.
+4. Intake still reads employee names and currencies through `storage.py`, so its
+   behaviour is unchanged. `records.py` reuses the same name lookup.
+
+### Limitations
+
+- **A wrong fact gives a consistently wrong decision.** A prohibited item classed as
+  `other` would be paid at actual cost, with only a reviewer warning. Quote and sum
+  checks cannot detect a misread kind or detail.
+- The sample facts were prepared by hand, with the policy known. They test the
+  engine, not extraction; no model has produced facts yet.
+- Keyword tripwires, forced injection patterns, the save gate and reply validation
+  belong to increment 3. `injection_attempt` is currently set only from
+  `injection_quote`, and `tripwire_notes` are only quote-checked.
+- A meal split into several items would get the limit more than once. Items with the
+  same or no meal date only raise a warning.
+- An item with an unknown amount and no category receipt rule is not also asked for
+  a receipt until its amount is known.
+- Pre-approval reuse cannot be tracked, and the receipt itself is never inspected.
+- `reply_requirements` and `missing_items` include the facts' item descriptions,
+  which are untrusted text for the later reply validator.
+
+### Test results
+
+Run on 2026-11-30, Windows 11, Python 3.10.11: 192 tests (90 earlier, 102 new),
+191 passed, 0 failed, 1 skipped (the symbolic-link test described above). No API
+call was made and no dependency was installed.
+
+In a scratch copy, ten deliberate engine defects were planted one at a time
+(check order, short circuit, deadline, receipt, split and monthly-cap boundaries,
+final clamp, EX-200 citation, software rejection, pre-approval type). The engine
+tests failed for every one.
