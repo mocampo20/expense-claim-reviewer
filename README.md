@@ -56,7 +56,7 @@ Run all commands from the project folder. Each web command opens <http://127.0.0
 
 **Why `--demo`?** It creates the local demo accounts below, in a separate folder, and only on a local address. Without it, the portal uses `portal_runtime/` and creates no accounts. The space around the first `--` is required.
 
-**CLI** (`review` and `chat` are paid; add `--check` to either for an offline check):
+**CLI** (`review` and `chat` are paid; add `--check` to either for an offline check, which for `chat` needs a previously reviewed claim):
 
 ```powershell
 .\.venv\Scripts\python.exe -m expense_reviewer import data\claims.json
@@ -174,14 +174,16 @@ The tests run offline using fake model responses, with no paid requests. They ta
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-Latest local run (816 tests): one failure and one skipped test. `test_no_sample_data_is_written_into_application_code` fails because demo setup names a sample employee, Daniel Okafor.
+Latest local run (2026-11-30, Windows, Python 3.10.11): 816 tests, **one failure** and one skipped test. `test_no_sample_data_is_written_into_application_code` fails because demo setup names a sample employee, Daniel Okafor.
 
 | Deliverable | Location |
 | --- | --- |
-| Results for the ten sample claims | [`results/`](results/), `CLM-3001.json` to `CLM-3010.json` |
-| Session evidence (review, follow-ups across a restart) | **Not yet included** |
+| Results for the ten sample claims | [`results/`](results/), `CLM-3001.json` to `CLM-3010.json` (all ten included; see below) |
+| Session evidence (review, follow-ups across a restart) | **Not yet included** (there is no `evidence/` folder) |
 | Single-claim tool-call trace | **Not yet included.** Local runs write logs to `logs/audit/` under the data folder (git ignores the default folders). |
 | Reflection | [`reflection.md`](reflection.md) |
+
+The saved results predate later changes to the agent, prompts, policy engine and reply validators, and have not been regenerated. Their decisions, amounts, escalation targets, flags and policy references match the current tests' expected outcomes. This comparison does not rerun the model or revalidate the replies.
 
 ## 10. Known limitations
 
