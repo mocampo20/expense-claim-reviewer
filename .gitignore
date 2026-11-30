@@ -1,0 +1,50 @@
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- Python cache files ---
+__pycache__/
+*.py[cod]
+
+# --- Test and tooling caches ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Local IDE and tool configuration ---
+.vscode/
+.idea/
+*.code-workspace
+*.swp
+.claude/settings.local.json
+
+# --- Local runtime logs and session data ---
+# Directories are anchored to the project root so that copies placed inside
+# results/ or evidence/ remain trackable.
+/logs/
+/sessions/
+/.sessions/
+*.log
+# Deliverables may include logs (for example a tool-call trace).
+!/evidence/**/*.log
+!/results/**/*.log
+
+# --- Real environment files and credentials ---
+# Keep this section last: the last matching rule wins, so the exceptions
+# above can never re-include a secret.
+.env
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+credentials.json
+.credentials.json
+secrets.json
