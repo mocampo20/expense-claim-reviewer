@@ -1724,3 +1724,37 @@ Update architecture documentation only if necessary.
 
 ## Final report
 ````
+
+## Prompt #011.1
+
+````text
+# Prompt #011.1 — Prevent False Escalation Claims
+
+During live validation, all ten sample claims produced the expected financial decisions, amounts, policy references, flags and escalation targets.
+
+However, two employee replies incorrectly claimed that an escalation had already been performed:
+
+- CLM-3005: "I have passed the claim to our compliance team for review."
+- CLM-3009: "I've passed your claim to them."
+
+The application recommends escalation but does not actually contact or forward claims to anyone.
+
+Make a minimal correction to the existing prompts and reply validation to prevent unsupported claims of completed escalation.
+
+Allow wording such as "I recommend referring your claim to a finance controller for further review."
+
+Requirements:
+
+- Preserve all existing financial rules and security controls.
+- Do not hardcode claim IDs or sample replies.
+- Add only focused regression tests.
+- Run relevant tests, then the full regression suite once.
+- No mutation testing is needed for this correction.
+- No new dependencies or unrelated refactoring.
+- Do not access the real .env or make live API requests.
+- Do not manually modify generated decision files.
+- Append this prompt and a brief implementation report to the existing documentation.
+- Do not commit or push.
+
+Report the changes, test results and remaining limitations, then stop.
+````

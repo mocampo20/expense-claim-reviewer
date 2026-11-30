@@ -237,6 +237,37 @@ class IncrementEightReplyTests(ReplyTestCase):
         )
 
 
+class EscalationClaimTests(ReplyTestCase):
+    """The application recommends an escalation; it never performs one."""
+
+    def test_completed_escalation_claims(self):
+        self.assert_sentences(
+            "CLM-3005", "ESCALATION_CLAIM",
+            bad=(
+                "I have passed the claim to our compliance team for review.",
+                "I've passed your claim to them.",
+                "We’ve already forwarded it to compliance.",
+                "I escalated this.",
+                "I am referring your claim to a finance controller.",
+                "Your claim has been\nescalated.",
+                "This claim was referred to our compliance team.",
+                "Your claim is being sent to your manager.",
+                "I have notified your manager.",
+                "The compliance team has been informed.",
+                "Your claim is now with our compliance team.",
+            ),
+            good=(
+                "I recommend referring your claim to a finance controller for "
+                "further review.",
+                "We recommend that this claim be referred to compliance.",
+                "This claim should be escalated to your manager.",
+                "Your claim has not been forwarded to anyone.",
+                "I have not contacted your manager.",
+                "I have referred to the expense policy.",
+            ),
+        )
+
+
 class MoneyTests(ReplyTestCase):
     def test_unknown_amounts(self):
         self.assert_sentences(

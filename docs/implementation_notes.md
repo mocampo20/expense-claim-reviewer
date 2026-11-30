@@ -1076,3 +1076,40 @@ payment timing through. The same rules still apply to replies and chat answers.
 - All new facts and replies in tests were written by hand. No live model request
   was made and `.env` was not opened. How a live model responds to the stricter
   checks is **not verified**.
+
+## Increment 8.1: false escalation claims
+
+**Reported by the user from live validation (not run here):** all ten sample
+claims gave the expected decisions, amounts, references, flags and targets, but
+the replies for CLM-3005 and CLM-3009 said the claim had been passed on. The
+application only recommends an escalation. No existing rule covered this.
+
+- `prompts.py`: both system prompts now say that nothing is forwarded and nobody
+  is contacted; the review prompt asks the reply to recommend a referral.
+- `validators.py`: new hard stop `ESCALATION_CLAIM` in `check_hard_stops`, so it
+  applies to the pre-save hook, the save gate and chat answers. It refuses listed
+  wordings of a done or in-progress referral or contact. "I recommend referring
+  your claim ..." and "should be referred" pass.
+- Financial rules, required reply content and other checks are unchanged. No
+  decision file was edited; replies already saved keep their wording.
+
+### Limitations
+
+- English word matching only. Paraphrases such as "Your claim has gone to
+  compliance", "I've let the compliance team know" or "Escalated to compliance."
+  can still pass.
+- Future promises ("I will forward your claim") are not refused; the rule covers
+  done and in-progress claims. The required wording "a finance controller will
+  decide" is unchanged.
+- It may refuse harmless text, such as "Once your claim has been referred to
+  compliance, ..." or a true statement that someone else forwarded something.
+- How a live model responds to the new prompt and check is **not verified**.
+
+### Tests
+
+- One new test method with refused and allowed sentences in
+  `tests/test_validators.py`; it failed before the fix.
+- Run on 2026-11-30, Windows 11, Python 3.10.11: nine relevant modules ran 336
+  tests, all passed. `python -m unittest discover -s tests -t .`, run once, ran
+  698 tests: 697 passed, 0 failed, 1 skipped.
+- No mutation testing, live request or `.env` access.

@@ -360,6 +360,42 @@ _APPROVED_PATTERNS = (
     r"(?<![\w-])approval (is |has been )?(granted|given|confirmed)\b",
 )
 
+# The application only recommends an escalation: it forwards nothing and contacts
+# nobody. Done and in-progress wordings are refused; "I recommend referring" and
+# "should be referred" are not.
+_ACTOR = (
+    r"\b(i|we)(?:'ve|'d| have| had)?(?: (?:also|already|now|just))*"
+    r"(?: (?:am|are)|'m|'re)?(?: (?:also|already|now))* "
+)
+_HANDOVER_OBJECT = (
+    r"(it\b|this\b|your \w+|(the|this) (claim|expense|request|case|matter|details)\b)"
+)
+_RECIPIENT = r"(manager|finance( controller| team)?|controller|compliance( team)?)"
+_PASSIVE = (
+    r"(has been|have been|had been|was|were|is being|are being)"
+    r"( (also|already|now|just))* "
+)
+
+_ESCALATION_CLAIM_PATTERNS = (
+    _ACTOR + r"(escalated|escalating)\b",
+    _ACTOR + r"(passed|passing|forwarded|forwarding|referred|referring|sent|sending|"
+    r"shared|sharing|routed|routing|handed|handing|raised|raising|flagged|flagging|"
+    r"submitted|submitting|reported|reporting|transferred|transferring|"
+    r"directed|directing|assigned|assigning)( (on|over|along))? " + _HANDOVER_OBJECT,
+    _ACTOR + r"(notified|notifying|contacted|contacting|informed|informing|alerted|"
+    r"alerting|emailed|emailing|messaged|messaging) (them\b|"
+    r"((the|our|your|a) )?" + _RECIPIENT + r"\b)",
+    r"\b" + _PASSIVE + r"escalated\b",
+    # "submitted" is left out: "your claim was submitted late" is the employee's act.
+    r"\b(claim|expense|request|case|matter|it|this) " + _PASSIVE
+    + r"(passed|forwarded|referred(?! to (in|as)\b)|routed|handed|flagged|"
+    r"sent|shared|assigned|raised|reported|transferred)( (on|over|along))? "
+    r"(to|for)\b",
+    r"\b" + _RECIPIENT + r" " + _PASSIVE + r"(notified|contacted|informed|alerted)\b",
+    r"\b(claim|expense|request|case|matter) (is|'s) (now )?with "
+    r"((the|our|your|a) )?" + _RECIPIENT + r"\b",
+)
+
 _ACCUSATION_PATTERNS = (
     r"\b(fraud\w*|dishonest\w*|lie[ds]?|lying|liar|cheat\w*|suspicious\w*|"
     r"suspect(s|ed)?|deliberate(ly)?|intentional(ly)?|on purpose|manipulat\w*|"
@@ -464,6 +500,12 @@ def check_hard_stops(claim: Claim, records: Records, reply: str) -> list[str]:
         reject("PAYMENT_CLAIM", "do not state or imply payment, or give a date for it")
     if any(_search(p, text) for p in _APPROVED_PATTERNS):
         reject("FINAL_APPROVAL", "a decision is a recommendation, subject to final review")
+    if any(_search(p, text) for p in _ESCALATION_CLAIM_PATTERNS):
+        reject(
+            "ESCALATION_CLAIM",
+            "nothing has been forwarded and nobody contacted; only recommend a "
+            "referral",
+        )
     if any(_search(p, text) for p in _ACCUSATION_PATTERNS):
         reject("ACCUSATION", "do not accuse the employee or suggest bad intent")
     if _mentions_other_employee(claim, records, text):
